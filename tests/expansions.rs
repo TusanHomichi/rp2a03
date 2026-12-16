@@ -144,3 +144,53 @@ fn vrc7_builtin_and_custom_fm_patches_work() {
     write_vrc7(&mut chip, 0x21, 0x18);
     assert!(peak_of(&mut chip) > 0.03);
 }
+
+#[test]
+fn vrc7_damp_rekey_and_am_pm_lfo_work() {
+    let mut chip = Rp2a03::new(Region::Ntsc)
+        .with_expansions(ExpansionFlags::VRC7)
+        .with_output_filter(OutputFilter::DcBlock);
+    chip.set_mute_mask(0x1F); // isolate VRC7 from core 2A03
+    let write_vrc7 = |c: &mut Rp2a03, reg: u8, val: u8| {
+        c.write_register(0x9010, reg);
+        c.write_register(0x9030, val);
+    };
+    // Patch 11 (Vibraphone: AM + PM enabled, fast AR=15, sustained release)
+    write_vrc7(&mut chip, 0x30, 0xB0);
+    write_vrc7(&mut chip, 0x10, 0xAB);
+    write_vrc7(&mut chip, 0x20, 0x3A); // key-on + sustain
+    let mut hold = [0.0_f32; 480]; // 10 ms at 48 kHz
+    chip.render_mono_f32(48_000, &mut hold);
+    let pre_peak = hold.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    assert!(pre_peak > 0.08);
+
+    // Key-off briefly, then immediately re-key while still ringing -> triggers DAMP.
+    write_vrc7(&mut chip, 0x20, 0x2A);
+    let mut brief_rel = [0.0_f32; 48]; // 1 ms
+    chip.render_mono_f32(48_000, &mut brief_rel);
+    write_vrc7(&mut chip, 0x20, 0x3A); // re-key into DAMP
+
+    // During DAMP (~2 ms) the carrier ramps toward silence before re-attacking.
+    let mut damp_and_reattack = [0.0_f32; 480]; // 10 ms
+    chip.render_mono_f32(48_000, &mut damp_and_reattack);
+    assert!(damp_and_reattack.iter().all(|s| s.is_finite()));
+    // Minimum 0.5 ms window RMS during DAMP should dip well below the steady-state peak,
+    // and the re-attacked tail (5..10 ms) should recover cleanly.
+    let mut min_win = f32::MAX;
+    for chunk in damp_and_reattack[..240].as_chunks::<24>().0 {
+        let rms = (chunk.iter().map(|&x| x * x).sum::<f32>() / 24.0).sqrt();
+        min_win = min_win.min(rms);
+    }
+    let post_peak = damp_and_reattack[240..]
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        min_win < pre_peak * 0.25,
+        "expected DAMP dip: min_win={min_win}, pre_peak={pre_peak}"
+    );
+    assert!(
+        post_peak > pre_peak * 0.4 && post_peak > min_win * 4.0,
+        "expected re-attack recovery: post_peak={post_peak}, min_win={min_win}, pre_peak={pre_peak}"
+    );
+}

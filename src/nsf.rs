@@ -264,13 +264,27 @@ impl<'a> NsfFile<'a> {
     }
 
     /// CPU cycles between `PLAY` calls for the selected region.
+    ///
+    /// Per the NESdev NSF specification, the historical sentinel rates
+    /// `16_666` / `16_667` µs (`$411A` / `$411B`, NTSC) and `20_000` µs
+    /// (`$4E20`, PAL) represent standard PPU NMI frame timing (`60.0988 Hz` =
+    /// `29_781` NTSC CPU cycles; `50.0070 Hz` = `33_248` PAL CPU cycles), while
+    /// non-standard driver rates (e.g. 120 Hz / 240 Hz) are honored verbatim.
     pub fn play_period_cycles(&self) -> u32 {
-        let clock = u64::from(self.region.cpu_clock_hz());
-        let speed_us = match self.region {
-            Region::Pal => u64::from(self.pal_speed_us),
-            Region::Ntsc | Region::Dendy => u64::from(self.ntsc_speed_us),
-        };
-        ((clock * speed_us + 500_000) / 1_000_000).max(1000) as u32
+        match self.region {
+            Region::Pal if matches!(self.pal_speed_us, 19_997 | 20_000) => 33_248,
+            Region::Ntsc if matches!(self.ntsc_speed_us, 16_639 | 16_640 | 16_666 | 16_667) => {
+                29_781
+            }
+            _ => {
+                let clock = u64::from(self.region.cpu_clock_hz());
+                let speed_us = match self.region {
+                    Region::Pal => u64::from(self.pal_speed_us),
+                    Region::Ntsc | Region::Dendy => u64::from(self.ntsc_speed_us),
+                };
+                ((clock * speed_us + 500_000) / 1_000_000).max(1000) as u32
+            }
+        }
     }
 }
 

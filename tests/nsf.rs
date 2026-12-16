@@ -71,3 +71,43 @@ fn bankswitched_nsf_and_nsfe_parse_and_play() {
     assert_eq!(NsfFile::parse(b"BAD!"), Err(NsfError::InvalidMagic));
     assert_eq!(NsfFile::parse(b"NES"), Err(NsfError::TooShort));
 }
+
+#[test]
+fn nsf_standard_sentinel_speeds_map_to_hardware_ppu_frames() {
+    let make_nsf = |region_byte: u8, ntsc_us: u16, pal_us: u16| {
+        let mut nsf = vec![0u8; 128 + 16];
+        nsf[..5].copy_from_slice(NSF_MAGIC);
+        nsf[5] = 1;
+        nsf[6] = 1;
+        nsf[7] = 1;
+        nsf[8..10].copy_from_slice(&0x8000u16.to_le_bytes());
+        nsf[10..12].copy_from_slice(&0x8000u16.to_le_bytes());
+        nsf[12..14].copy_from_slice(&0x8000u16.to_le_bytes());
+        nsf[0x6E..0x70].copy_from_slice(&ntsc_us.to_le_bytes());
+        nsf[0x78..0x7A].copy_from_slice(&pal_us.to_le_bytes());
+        nsf[0x7A] = region_byte;
+        nsf[128] = 0x60; // RTS
+        nsf
+    };
+
+    // Historical NTSC sentinel 16666 µs ($411A) -> exact 60.0988 Hz PPU frame (29,781 cycles)
+    let ntsc_legacy = make_nsf(0, 16_666, 0);
+    assert_eq!(
+        NsfFile::parse(&ntsc_legacy).unwrap().play_period_cycles(),
+        29_781
+    );
+
+    // Historical PAL sentinel 20000 µs ($4E20) -> exact 50.0070 Hz PPU frame (33,248 cycles)
+    let pal_legacy = make_nsf(1, 0, 20_000);
+    assert_eq!(
+        NsfFile::parse(&pal_legacy).unwrap().play_period_cycles(),
+        33_248
+    );
+
+    // Non-standard 120 Hz NTSC driver (8333 µs) is honored verbatim
+    let ntsc_120hz = make_nsf(0, 8_333, 0);
+    assert_eq!(
+        NsfFile::parse(&ntsc_120hz).unwrap().play_period_cycles(),
+        14_914
+    );
+}

@@ -4,6 +4,13 @@ All notable changes to `rp2a03` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-16
+
+### Improved
+- **Konami VRC7 / YM2413 (OPLL) hardware accuracy:** Added the hardware `DAMP` re-key stage (rate-14 carrier ramp to silence before resetting operator phases and starting attack), exact YM2413 Table III-7 7-bit envelope generator counter and logarithmic attack curve, exact Table III-6 modulator feedback (`0, π/16..4π`), exact `±8π` full-scale modulator-to-carrier FM phase deviation, and free-running hardware 3.70 Hz AM (210×64-sample triangle, 0..4.875 dB) and 6.07 Hz PM (±13.5 cents) LFOs unified across both `BandLimited` and `Average` resamplers.
+- **NSF hardware frame timing:** Mapped historical NSF sentinel rates (`16_666` / `16_667` µs `$411A`/`$411B` on NTSC; `20_000` µs `$4E20` on PAL) in `NsfFile::play_period_cycles` to exact NES/Famicom PPU NMI frame periods (`29_781` NTSC cycles / `60.0988 Hz`; `33_248` PAL cycles / `50.0070 Hz`) while preserving non-standard driver speeds verbatim.
+- **Performance:** Added 16-sample register-resident filter blocks (`as_chunks::<16>()`) with vectorized IEEE-754 magic-bias `f32 -> i16` conversion, factored `NesAnalog` partial-fraction gains, compact cold-split 6502 execution, and nibble-packed register-resident VRC7 EG rate descriptors.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added
