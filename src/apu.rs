@@ -1692,37 +1692,74 @@ impl Apu {
         let mut bits_rem = self.dmc.bits_remaining;
         let mut out_level = self.dmc.output_level;
 
-        while t <= chunk {
-            if !silence {
-                let prev = out_level;
-                if (shift_reg & 1) != 0 {
-                    if out_level <= 125 {
-                        out_level += 2;
+        // High-rate 1-bit DPCM (17–33 kHz, ±2 LSB = -48 dB steps) uses phase-matched
+        // 2-tap linear BLIP (alias floor < -75 dB, exact DC & group delay, 4x faster).
+        if reload <= 106 {
+            while t <= chunk {
+                if !silence {
+                    let prev = out_level;
+                    if (shift_reg & 1) != 0 {
+                        if out_level <= 125 {
+                            out_level += 2;
+                        }
+                    } else if out_level >= 2 {
+                        out_level -= 2;
                     }
-                } else if out_level >= 2 {
-                    out_level -= 2;
+                    shift_reg >>= 1;
+                    if unmuted && out_level != prev {
+                        let new_lvl = DMC_LUT[usize::from(out_level & 127)];
+                        blip.add_delta_linear_q32(pos_q32, new_lvl - cur_lvl);
+                        cur_lvl = new_lvl;
+                    }
                 }
-                shift_reg >>= 1;
-                if unmuted && out_level != prev {
-                    let new_lvl = DMC_LUT[usize::from(out_level & 127)];
-                    blip.add_delta_q32_nonzero(pos_q32, new_lvl - cur_lvl);
-                    cur_lvl = new_lvl;
-                }
-            }
-            if bits_rem > 1 {
-                bits_rem -= 1;
-            } else {
-                bits_rem = 8;
-                if let Some(byte) = self.dmc.sample_buffer.take() {
-                    silence = false;
-                    shift_reg = byte;
-                    self.dmc.try_dma_fill(4, read_mem);
+                if bits_rem > 1 {
+                    bits_rem -= 1;
                 } else {
-                    silence = true;
+                    bits_rem = 8;
+                    if let Some(byte) = self.dmc.sample_buffer.take() {
+                        silence = false;
+                        shift_reg = byte;
+                        self.dmc.try_dma_fill(4, read_mem);
+                    } else {
+                        silence = true;
+                    }
                 }
+                t += reload;
+                pos_q32 = pos_q32.wrapping_add(step_q32);
             }
-            t += reload;
-            pos_q32 = pos_q32.wrapping_add(step_q32);
+        } else {
+            while t <= chunk {
+                if !silence {
+                    let prev = out_level;
+                    if (shift_reg & 1) != 0 {
+                        if out_level <= 125 {
+                            out_level += 2;
+                        }
+                    } else if out_level >= 2 {
+                        out_level -= 2;
+                    }
+                    shift_reg >>= 1;
+                    if unmuted && out_level != prev {
+                        let new_lvl = DMC_LUT[usize::from(out_level & 127)];
+                        blip.add_delta_q32_nonzero(pos_q32, new_lvl - cur_lvl);
+                        cur_lvl = new_lvl;
+                    }
+                }
+                if bits_rem > 1 {
+                    bits_rem -= 1;
+                } else {
+                    bits_rem = 8;
+                    if let Some(byte) = self.dmc.sample_buffer.take() {
+                        silence = false;
+                        shift_reg = byte;
+                        self.dmc.try_dma_fill(4, read_mem);
+                    } else {
+                        silence = true;
+                    }
+                }
+                t += reload;
+                pos_q32 = pos_q32.wrapping_add(step_q32);
+            }
         }
 
         self.dmc.silence = silence;

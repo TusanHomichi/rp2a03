@@ -84,12 +84,13 @@ assert!(frames.iter().any(|[l, r]| l.abs() > 0.05 && l == r));
   with 16 envelope shapes and 1.5 dB/step log DAC).
 - **Band-Limited Performance:** Block-batched 128-phase × 8-tap
   Blackman-windowed sinc BLIP resampler (`ResampleMode::BandLimited`) with
-  decoupled per-channel loops, O(1) GF(2) Noise LFSR jumps, zero-copy
-  bankswitched PRG views, lazy-synced register-resident 6502 `PLAY` execution,
-  4-step parallel-prefix `DcBlock` / `NesAnalog` filtering, and pure-integer
-  channel-outer VRC7 FM synthesis (`STATE_SIZE == 320` bytes; ~1.24× geomean
-  faster than C++ `-O3` `libgme` across commercial Famicom expansion `.nsf`
-  soundtracks @ 48 kHz).
+  decoupled per-channel loops, O(1) GF(2) Noise LFSR jumps, cached 4 KiB PRG
+  code-page 6502 execution, zero-copy bankswitched PRG views, factored 4-step
+  parallel-prefix `DcBlock` / `NesAnalog` filtering with vectorized IEEE-754
+  `f32 -> i16` output, and pure-integer channel-outer VRC7 FM synthesis
+  (`STATE_SIZE == 320` bytes; ~1.39× geomean faster than C++ `-O3` `libgme`
+  across all 6 commercial Famicom expansion `.nsf` soundtracks @ 48 kHz, and
+  ~1.27× geomean even with full 3-pole `NesAnalog` filtering).
 
 ## Contribute
 

@@ -130,6 +130,36 @@ pub(crate) struct BlipBlock {
 }
 
 impl BlipBlock {
+    /// Creates an empty reusable stack block.
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self {
+            buf: [0.0_f32; BLIP_BLOCK + BLIP_TAPS],
+            len: 0,
+            base_q32: 0,
+            step_q32: 0,
+            has_deltas: false,
+        }
+    }
+
+    /// Re-initializes an existing stack block in-place (zero struct-copy overhead).
+    #[inline]
+    pub(crate) fn prepare(
+        &mut self,
+        len: usize,
+        base_q32: u64,
+        step_q32: u64,
+        tail: &[f32; BLIP_TAPS],
+    ) {
+        let clamped = len.min(BLIP_BLOCK);
+        self.buf[..BLIP_TAPS].copy_from_slice(tail);
+        self.buf[BLIP_TAPS..clamped + BLIP_TAPS].fill(0.0);
+        self.len = clamped;
+        self.base_q32 = base_q32;
+        self.step_q32 = step_q32;
+        self.has_deltas = tail.iter().any(|&x| x != 0.0);
+    }
+
     /// Initializes a stack block seeded with the previous block's 8-tap tail.
     #[inline]
     pub(crate) fn new(len: usize, base_q32: u64, step_q32: u64, tail: &[f32; BLIP_TAPS]) -> Self {
@@ -174,6 +204,19 @@ impl BlipBlock {
             return;
         }
         self.add_delta_q32_nonzero(pos_q32, delta);
+    }
+
+    /// Fast phase-matched 2-tap linear step injection for high-rate 1-bit DPCM
+    /// (±2 LSB = -48 dB steps): preserves exact DC sum and exact group delay
+    /// (`3.5 + frac`) matching the 8-tap sinc kernel.
+    #[inline(always)]
+    pub(crate) fn add_delta_linear_q32(&mut self, pos_q32: u64, delta: f32) {
+        self.has_deltas = true;
+        let idx = ((pos_q32 >> 32) as usize).min(BLIP_BLOCK);
+        let frac = f32::from((pos_q32 >> 16) as u16) * (1.0 / 65_536.0);
+        let d1 = delta * frac;
+        self.buf[idx + 3] += delta - d1;
+        self.buf[idx + 4] += d1;
     }
 
     /// Injects a band-limited step at CPU cycle offset `cycle_offset` within this block.
@@ -247,6 +290,32 @@ impl BlepResampler {
                 ((u128::from(out_rate_hz) << 32) / u128::from(clock_hz.max(1))) as u64;
         }
         self.cached_step_q32
+    }
+
+    /// Re-initializes an existing [`BlipBlock`] in-place and returns the exact
+    /// number of CPU cycles required to produce `samples` host samples.
+    #[inline]
+    pub(crate) fn begin_blip_block_into(
+        &mut self,
+        samples: usize,
+        clock_hz: u32,
+        out_rate_hz: u32,
+        block: &mut BlipBlock,
+    ) -> u32 {
+        let step_q32 = self.step_q32(clock_hz, out_rate_hz);
+        let base_q32 = if self.phase > 0 {
+            (((self.phase as u128) << 32) / u128::from(clock_hz.max(1))) as u64
+        } else {
+            0
+        };
+        let need_num = i64::from(samples as u32) * i64::from(clock_hz) - self.phase;
+        let block_cycles = if need_num <= 0 {
+            0
+        } else {
+            ((need_num + i64::from(out_rate_hz) - 1) / i64::from(out_rate_hz)) as u32
+        };
+        block.prepare(samples, base_q32, step_q32, &self.tail);
+        block_cycles
     }
 
     /// Exact number of CPU cycles required to produce `samples` host samples,

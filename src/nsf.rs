@@ -343,26 +343,6 @@ impl<'a> NsfBus<'a> {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn read_prg_u16_slow(&self, addr: u16) -> u16 {
-        let lo = self.read_prg(addr);
-        let hi = self.read_prg(addr.wrapping_add(1));
-        u16::from_le_bytes([lo, hi])
-    }
-
-    #[inline(always)]
-    fn read_prg_u16(&self, addr: u16) -> u16 {
-        let slot = usize::from((addr >> 12) & 7);
-        let off = usize::from(addr & 0x0FFF);
-        if off < 4095
-            && let Some(bank) = self.prg_banks[slot]
-        {
-            return u16::from_le_bytes([bank[off], bank[off + 1]]);
-        }
-        self.read_prg_u16_slow(addr)
-    }
-
     #[inline]
     fn map_prg_bank(&mut self, slot: usize, bank: u8) {
         let padding = usize::from(self.load_addr & 0x0FFF);
@@ -428,6 +408,8 @@ impl<'a> NsfBus<'a> {
 struct NsfBlockBus<'b, 'a> {
     bus: &'b mut NsfBus<'a>,
     block: &'b mut BlipBlock,
+    code_bank: &'a [u8; 4096],
+    code_base: u16, // 4 KiB aligned PC base ($8000..=$F000), or 0 when uncached
     apu_cyc: u32,
     exp_cyc: u32,
     cpu_cyc: u32,
@@ -505,6 +487,8 @@ impl NsfBlockBus<'_, '_> {
                 self.flush_apu();
             }
             self.bus.write(addr, val);
+            // Invalidate cached 4 KiB code bank pointer so next fetch re-binds.
+            self.code_base = 0;
             return;
         }
         if self.exp_bits != 0 && addr >= 0x4040 {
@@ -523,11 +507,24 @@ impl NsfBlockBus<'_, '_> {
                 self.flush_exp();
             }
         }
+        if self.bus.fds_enabled && (0x8000..=0xDFFF).contains(&addr) {
+            self.code_base = 0;
+        }
         self.bus.write(addr, val);
     }
+
     #[cold]
     #[inline(never)]
-    fn fetch_code_low(&mut self, pc: u16) -> u8 {
+    fn fetch_code_miss(&mut self, pc: u16) -> u8 {
+        if pc >= 0x8000 {
+            let slot = usize::from((pc >> 12) & 7);
+            if let Some(bank) = self.bus.prg_banks[slot] {
+                self.code_bank = bank;
+                self.code_base = pc & 0xF000;
+                return bank[usize::from(pc & 0x0FFF)];
+            }
+            return self.bus.prg_mem[slot][usize::from(pc & 0x0FFF)];
+        }
         if pc < 0x2000 {
             self.bus.ram[usize::from(pc & 0x07FF)]
         } else if pc >= 0x6000 {
@@ -539,7 +536,7 @@ impl NsfBlockBus<'_, '_> {
 
     #[cold]
     #[inline(never)]
-    fn fetch_code_u16_low(&mut self, pc: u16) -> u16 {
+    fn fetch_code_u16_miss(&mut self, pc: u16) -> u16 {
         let lo = self.fetch_code(pc);
         let hi = self.fetch_code(pc.wrapping_add(1));
         u16::from_le_bytes([lo, hi])
@@ -549,19 +546,22 @@ impl NsfBlockBus<'_, '_> {
 impl Bus6502 for NsfBlockBus<'_, '_> {
     #[inline(always)]
     fn fetch_code(&mut self, pc: u16) -> u8 {
-        if pc >= 0x8000 {
-            self.bus.read_prg(pc)
+        let off = pc ^ self.code_base;
+        if off < 0x1000 {
+            self.code_bank[usize::from(off)]
         } else {
-            self.fetch_code_low(pc)
+            self.fetch_code_miss(pc)
         }
     }
 
     #[inline(always)]
     fn fetch_code_u16(&mut self, pc: u16) -> u16 {
-        if pc >= 0x8000 {
-            self.bus.read_prg_u16(pc)
+        let off = pc ^ self.code_base;
+        if off < 0x0FFF {
+            let idx = usize::from(off);
+            u16::from_le_bytes([self.code_bank[idx], self.code_bank[idx + 1]])
         } else {
-            self.fetch_code_u16_low(pc)
+            self.fetch_code_u16_miss(pc)
         }
     }
 
@@ -955,6 +955,8 @@ impl<'a> NsfPlayer<'a> {
                 let mut active = NsfBlockBus {
                     bus: &mut self.bus,
                     block,
+                    code_bank: &ZERO_BANK,
+                    code_base: 0,
                     apu_cyc: cyc_off,
                     exp_cyc: cyc_off,
                     cpu_cyc: cyc_off,
@@ -978,11 +980,15 @@ impl<'a> NsfPlayer<'a> {
         self.bus.apu.prepare_filter(rate);
         let clock_hz = self.bus.apu.clock_hz;
         if self.bus.apu.resampler.mode == ResampleMode::BandLimited && rate <= clock_hz {
+            let mut block = BlipBlock::empty();
             let mut pos = 0usize;
             while pos < out.len() {
                 let n = (out.len() - pos).min(BLIP_BLOCK);
-                let (block_cycles, mut block) =
-                    self.bus.apu.resampler.begin_blip_block(n, clock_hz, rate);
+                let block_cycles = self
+                    .bus
+                    .apu
+                    .resampler
+                    .begin_blip_block_into(n, clock_hz, rate, &mut block);
                 self.run_block_blip(block_cycles, &mut block);
                 self.bus
                     .apu
@@ -1018,11 +1024,15 @@ impl<'a> NsfPlayer<'a> {
         self.bus.apu.prepare_filter(rate);
         let clock_hz = self.bus.apu.clock_hz;
         if self.bus.apu.resampler.mode == ResampleMode::BandLimited && rate <= clock_hz {
+            let mut block = BlipBlock::empty();
             let mut pos = 0usize;
             while pos < out.len() {
                 let n = (out.len() - pos).min(BLIP_BLOCK);
-                let (block_cycles, mut block) =
-                    self.bus.apu.resampler.begin_blip_block(n, clock_hz, rate);
+                let block_cycles = self
+                    .bus
+                    .apu
+                    .resampler
+                    .begin_blip_block_into(n, clock_hz, rate, &mut block);
                 self.run_block_blip(block_cycles, &mut block);
                 self.bus
                     .apu
@@ -1058,11 +1068,15 @@ impl<'a> NsfPlayer<'a> {
         self.bus.apu.prepare_filter(rate);
         let clock_hz = self.bus.apu.clock_hz;
         if self.bus.apu.resampler.mode == ResampleMode::BandLimited && rate <= clock_hz {
+            let mut block = BlipBlock::empty();
             let mut pos = 0usize;
             while pos < out.len() {
                 let n = (out.len() - pos).min(BLIP_BLOCK);
-                let (block_cycles, mut block) =
-                    self.bus.apu.resampler.begin_blip_block(n, clock_hz, rate);
+                let block_cycles = self
+                    .bus
+                    .apu
+                    .resampler
+                    .begin_blip_block_into(n, clock_hz, rate, &mut block);
                 self.run_block_blip(block_cycles, &mut block);
                 self.bus
                     .apu

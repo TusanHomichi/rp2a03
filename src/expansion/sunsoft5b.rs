@@ -201,30 +201,34 @@ impl Sunsoft5bAudio {
         self.prescaler -= cycles as u8;
     }
 
+    #[inline(always)]
+    fn chan_out(&self, ch: usize, mixer: u8, noise_high: bool) -> f32 {
+        if (self.mute_mask & (1u8 << ch)) != 0 {
+            return 0.0;
+        }
+        if ((mixer & (1u8 << ch)) != 0 || self.tone_out[ch])
+            && ((mixer & (8u8 << ch)) != 0 || noise_high)
+        {
+            let reg = self.regs[8 + ch];
+            let idx = if (reg & 0x10) != 0 {
+                usize::from(self.env_level & 31)
+            } else {
+                let v = reg & 0x0F;
+                if v == 0 { 0 } else { usize::from(v * 2 + 1) }
+            };
+            YM2149_DAC_SCALED[idx]
+        } else {
+            0.0
+        }
+    }
+
     #[inline]
     pub fn output(&self) -> f32 {
         let mixer = self.regs[7];
         let noise_high = (self.noise_lfsr & 1) != 0;
-        let mut sum = 0.0_f32;
-        for ch in 0..3 {
-            if (self.mute_mask & (1u8 << ch)) != 0 {
-                continue;
-            }
-            let tone_off = (mixer & (1u8 << ch)) != 0;
-            let noise_off = (mixer & (8u8 << ch)) != 0;
-            let high = (tone_off || self.tone_out[ch]) && (noise_off || noise_high);
-            if high {
-                let reg = self.regs[8 + ch];
-                let idx = if (reg & 0x10) != 0 {
-                    usize::from(self.env_level & 31)
-                } else {
-                    let v = reg & 0x0F;
-                    if v == 0 { 0 } else { usize::from(v * 2 + 1) }
-                };
-                sum += YM2149_DAC_SCALED[idx];
-            }
-        }
-        sum
+        self.chan_out(0, mixer, noise_high)
+            + self.chan_out(1, mixer, noise_high)
+            + self.chan_out(2, mixer, noise_high)
     }
 
     #[inline]

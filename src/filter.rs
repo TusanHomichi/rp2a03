@@ -114,6 +114,38 @@ pub(crate) struct FilterState {
     pf_c: [f32; 3],
 }
 
+#[inline(always)]
+fn f32_to_i16_stereo_scaled(src: &[f32], scale: f32, out: &mut [[i16; 2]]) {
+    // IEEE-754 magic-bias conversion: for any finite x in [-32768.0, 32767.0],
+    // adding 1.5 * 2^23 aligns the integer part into the low 16 mantissa bits
+    // in exact two's complement (rounded to nearest-even), allowing LLVM to
+    // auto-vectorize 4–8 stereo frames at once via SSE2 mulps/maxps/cmpltps/addps/packssdw!
+    const MAGIC: f32 = 12_582_912.0;
+    for (dst, &x) in out.iter_mut().zip(src.iter()) {
+        let s = ((x * scale).clamp(-32_768.0, 32_767.0) + MAGIC).to_bits() as i16;
+        *dst = [s, s];
+    }
+}
+
+#[inline(always)]
+fn f32_to_i16_stereo(src: &[f32], out: &mut [[i16; 2]]) {
+    const MAGIC: f32 = 12_582_912.0;
+    for (dst, &x) in out.iter_mut().zip(src.iter()) {
+        let s = (x.clamp(-32_768.0, 32_767.0) + MAGIC).to_bits() as i16;
+        *dst = [s, s];
+    }
+}
+
+#[inline(always)]
+fn simd4_add(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+
+#[inline(always)]
+fn simd4_scale(a: [f32; 4], s: f32) -> [f32; 4] {
+    [a[0] * s, a[1] * s, a[2] * s, a[3] * s]
+}
+
 impl Default for FilterState {
     fn default() -> Self {
         Self::new(OutputFilter::DcBlock)
@@ -391,42 +423,41 @@ impl FilterState {
                     out.fill([0, 0]);
                     return;
                 }
-                // 4-step parallel prefix recurrence breaks the 7-cycle f32
-                // mulss+addss loop-carried dependency by 4x (exact same math!),
-                // keeping Pass 1 purely in XMM registers without i16 spills.
+                // 4-step parallel prefix recurrence in normalized f32 (eliminates
+                // per-sample scalar * 32767.0) processed in register-resident
+                // 16-sample blocks (zero 4 KiB stack memset!) into SSE2 i16 output.
                 let r1 = self.hpf1.r;
                 let r2 = r1 * r1;
                 let r3 = r2 * r1;
                 let r4 = r2 * r2;
-                let mut y = self.hpf1.prev_out * 32_767.0;
-                let mut tmp = [0.0_f32; crate::resample_blep::BLIP_BLOCK];
-                let n = deltas.len();
-                let mut i = 0usize;
-                while i + 4 <= n {
-                    let d0 = deltas[i] * 32_767.0;
-                    let d1 = deltas[i + 1] * 32_767.0;
-                    let d2 = deltas[i + 2] * 32_767.0;
-                    let d3 = deltas[i + 3] * 32_767.0;
-                    let t1 = r1 * d0 + d1;
-                    let t2 = r1 * t1 + d2;
-                    let t3 = r1 * t2 + d3;
-                    tmp[i] = r1 * y + d0;
-                    tmp[i + 1] = r2 * y + t1;
-                    tmp[i + 2] = r3 * y + t2;
-                    y = r4 * y + t3;
-                    tmp[i + 3] = y;
-                    i += 4;
+                let mut y = self.hpf1.prev_out;
+                let (d_chunks, d_rem) = deltas.as_chunks::<16>();
+                let (o_chunks, o_rem) = out.as_chunks_mut::<16>();
+                for (dc, oc) in d_chunks.iter().zip(o_chunks.iter_mut()) {
+                    let mut buf = [0.0_f32; 16];
+                    for k in 0..4 {
+                        let base = k * 4;
+                        let d0 = dc[base];
+                        let d1 = dc[base + 1];
+                        let d2 = dc[base + 2];
+                        let d3 = dc[base + 3];
+                        let t1 = r1 * d0 + d1;
+                        let t2 = r1 * t1 + d2;
+                        let t3 = r1 * t2 + d3;
+                        buf[base] = r1 * y + d0;
+                        buf[base + 1] = r2 * y + t1;
+                        buf[base + 2] = r3 * y + t2;
+                        y = r4 * y + t3;
+                        buf[base + 3] = y;
+                    }
+                    f32_to_i16_stereo_scaled(&buf, 32_767.0, oc);
                 }
-                while i < n {
-                    y = deltas[i] * 32_767.0 + r1 * y;
-                    tmp[i] = y;
-                    i += 1;
-                }
-                for (dst, &v) in out.iter_mut().zip(tmp[..n].iter()) {
-                    let s = v as i16;
+                for (&d, dst) in d_rem.iter().zip(o_rem.iter_mut()) {
+                    y = d + r1 * y;
+                    let s = (y * 32_767.0) as i16;
                     *dst = [s, s];
                 }
-                self.hpf1.prev_out = flush_denormal(y * (1.0 / 32_767.0));
+                self.hpf1.prev_out = flush_denormal(y);
             }
             OutputFilter::NesAnalog => {
                 if !has_deltas && self.pf_s[0] == 0.0 && self.pf_s[1] == 0.0 && self.pf_s[2] == 0.0
@@ -434,10 +465,32 @@ impl FilterState {
                     out.fill([0, 0]);
                     return;
                 }
-                let mut s0 = self.pf_s[0] * 32_767.0;
-                let mut s1 = self.pf_s[1] * 32_767.0;
-                let mut s2 = self.pf_s[2] * 32_767.0;
+                // Factor each pole's gain c_k out of the recurrence:
+                //   u_k[n] = p_k * u_k[n-1] + d[n],  y[n] = c0*u0 + c1*u1 + c2*u2
+                // Eliminates all per-sample c_k * d multiplies and lets the 3-pole
+                // linear combination run in 4-wide SSE2 mulps + addps with zero
+                // horizontal lane extractions!
                 let [p0, p1, p2] = self.pf_p;
+                let [c0_raw, c1_raw, c2_raw] = self.pf_c;
+                let mut u0 = if c0_raw != 0.0 {
+                    self.pf_s[0] / c0_raw
+                } else {
+                    0.0
+                };
+                let mut u1 = if c1_raw != 0.0 {
+                    self.pf_s[1] / c1_raw
+                } else {
+                    0.0
+                };
+                let mut u2 = if c2_raw != 0.0 {
+                    self.pf_s[2] / c2_raw
+                } else {
+                    0.0
+                };
+                let c0 = c0_raw * 32_767.0;
+                let c1 = c1_raw * 32_767.0;
+                let c2 = c2_raw * 32_767.0;
+
                 let p0_2 = p0 * p0;
                 let p0_3 = p0_2 * p0;
                 let p0_4 = p0_2 * p0_2;
@@ -447,68 +500,73 @@ impl FilterState {
                 let p2_2 = p2 * p2;
                 let p2_3 = p2_2 * p2;
                 let p2_4 = p2_2 * p2_2;
-                let c0 = self.pf_c[0] * 32_767.0;
-                let c1 = self.pf_c[1] * 32_767.0;
-                let c2 = self.pf_c[2] * 32_767.0;
-                let mut tmp = [0.0_f32; crate::resample_blep::BLIP_BLOCK];
-                let n = deltas.len();
-                let mut i = 0usize;
-                while i + 4 <= n {
-                    let d0 = deltas[i];
-                    let d1 = deltas[i + 1];
-                    let d2 = deltas[i + 2];
-                    let d3 = deltas[i + 3];
 
-                    let a0 = c0 * d0;
-                    let a1 = p0 * a0 + c0 * d1;
-                    let a2 = p0 * a1 + c0 * d2;
-                    let a3 = p0 * a2 + c0 * d3;
-                    let y0_0 = p0 * s0 + a0;
-                    let y0_1 = p0_2 * s0 + a1;
-                    let y0_2 = p0_3 * s0 + a2;
-                    s0 = p0_4 * s0 + a3;
+                let (d_chunks, d_rem) = deltas.as_chunks::<16>();
+                let (o_chunks, o_rem) = out.as_chunks_mut::<16>();
+                for (dc, oc) in d_chunks.iter().zip(o_chunks.iter_mut()) {
+                    let mut buf = [0.0_f32; 16];
+                    for k in 0..4 {
+                        let base = k * 4;
+                        let d0 = dc[base];
+                        let d1 = dc[base + 1];
+                        let d2 = dc[base + 2];
+                        let d3 = dc[base + 3];
 
-                    let b0 = c1 * d0;
-                    let b1 = p1 * b0 + c1 * d1;
-                    let b2 = p1 * b1 + c1 * d2;
-                    let b3 = p1 * b2 + c1 * d3;
-                    let y1_0 = p1 * s1 + b0;
-                    let y1_1 = p1_2 * s1 + b1;
-                    let y1_2 = p1_3 * s1 + b2;
-                    s1 = p1_4 * s1 + b3;
+                        let t0_1 = p0 * d0 + d1;
+                        let t0_2 = p0 * t0_1 + d2;
+                        let t0_3 = p0 * t0_2 + d3;
+                        let v0 = [
+                            p0 * u0 + d0,
+                            p0_2 * u0 + t0_1,
+                            p0_3 * u0 + t0_2,
+                            p0_4 * u0 + t0_3,
+                        ];
+                        u0 = v0[3];
 
-                    let e0 = c2 * d0 + 1e-14_f32;
-                    let e1 = p2 * e0 + c2 * d1 + 1e-14_f32;
-                    let e2 = p2 * e1 + c2 * d2 + 1e-14_f32;
-                    let e3 = p2 * e2 + c2 * d3 + 1e-14_f32;
-                    let y2_0 = p2 * s2 + e0;
-                    let y2_1 = p2_2 * s2 + e1;
-                    let y2_2 = p2_3 * s2 + e2;
-                    s2 = p2_4 * s2 + e3;
+                        let t1_1 = p1 * d0 + d1;
+                        let t1_2 = p1 * t1_1 + d2;
+                        let t1_3 = p1 * t1_2 + d3;
+                        let v1 = [
+                            p1 * u1 + d0,
+                            p1_2 * u1 + t1_1,
+                            p1_3 * u1 + t1_2,
+                            p1_4 * u1 + t1_3,
+                        ];
+                        u1 = v1[3];
 
-                    tmp[i] = (y0_0 + y1_0) + y2_0;
-                    tmp[i + 1] = (y0_1 + y1_1) + y2_1;
-                    tmp[i + 2] = (y0_2 + y1_2) + y2_2;
-                    tmp[i + 3] = (s0 + s1) + s2;
-                    i += 4;
+                        let t2_1 = p2 * d0 + d1;
+                        let t2_2 = p2 * t2_1 + d2;
+                        let t2_3 = p2 * t2_2 + d3 + 1e-18_f32;
+                        let v2 = [
+                            p2 * u2 + d0,
+                            p2_2 * u2 + t2_1,
+                            p2_3 * u2 + t2_2,
+                            p2_4 * u2 + t2_3,
+                        ];
+                        u2 = v2[3];
+
+                        let y = simd4_add(
+                            simd4_add(simd4_scale(v0, c0), simd4_scale(v1, c1)),
+                            simd4_scale(v2, c2),
+                        );
+                        buf[base] = y[0];
+                        buf[base + 1] = y[1];
+                        buf[base + 2] = y[2];
+                        buf[base + 3] = y[3];
+                    }
+                    f32_to_i16_stereo(&buf, oc);
                 }
-                while i < n {
-                    let d = deltas[i];
-                    s0 = p0 * s0 + c0 * d;
-                    s1 = p1 * s1 + c1 * d;
-                    s2 = p2 * s2 + c2 * d + 1e-14_f32;
-                    tmp[i] = (s0 + s1) + s2;
-                    i += 1;
+                for (&d, dst) in d_rem.iter().zip(o_rem.iter_mut()) {
+                    u0 = p0 * u0 + d;
+                    u1 = p1 * u1 + d;
+                    u2 = p2 * u2 + d + 1e-18_f32;
+                    let o = ((c0 * u0 + c1 * u1) + c2 * u2) as i16;
+                    *dst = [o, o];
                 }
-                for (dst, &y) in out.iter_mut().zip(tmp[..n].iter()) {
-                    let s = y as i16;
-                    *dst = [s, s];
-                }
-                const INV: f32 = 1.0 / 32_767.0;
                 self.pf_s = [
-                    flush_denormal(s0 * INV),
-                    flush_denormal(s1 * INV),
-                    flush_denormal(s2 * INV),
+                    flush_denormal(u0 * c0_raw),
+                    flush_denormal(u1 * c1_raw),
+                    flush_denormal(u2 * c2_raw),
                 ];
             }
             OutputFilter::LowPass(_) => {
@@ -592,6 +650,37 @@ mod tests {
                 expected[i],
                 actual[i]
             );
+        }
+
+        // Also verify stereo i16 parallel-prefix + magic-bias conversion matches within 1 LSB.
+        let mut parallel_i16 = FilterState::new(OutputFilter::NesAnalog);
+        parallel_i16.prepare(48_000);
+        let mut actual_i16 = [[0i16; 2]; 512];
+        let mut integ_i16 = 0.0_f64;
+        parallel_i16.drain_blip_stereo_i16(&deltas, true, &mut integ_i16, &mut actual_i16);
+        for i in 0..512 {
+            let want = (expected[i] * 32_767.0).clamp(-32_768.0, 32_767.0).round() as i16;
+            assert_eq!(actual_i16[i][0], actual_i16[i][1]);
+            assert!(
+                (i32::from(actual_i16[i][0]) - i32::from(want)).abs() <= 1,
+                "i16 sample {i} mismatch: want={want} got={}",
+                actual_i16[i][0]
+            );
+        }
+    }
+
+    #[test]
+    fn f32_to_i16_magic_handles_extremes_and_rounding() {
+        let input = [
+            -1e9_f32, -32_768.6, -32_768.0, -1.0, -0.4, 0.0, 0.4, 1.0, 32_767.0, 32_767.9, 1e9,
+        ];
+        let expected = [
+            -32_768i16, -32_768, -32_768, -1, 0, 0, 0, 1, 32_767, 32_767, 32_767,
+        ];
+        let mut out = [[0i16; 2]; 11];
+        f32_to_i16_stereo(&input, &mut out);
+        for (i, (&want, &got)) in expected.iter().zip(out.iter()).enumerate() {
+            assert_eq!(got, [want, want], "mismatch at index {i} for {}", input[i]);
         }
     }
 }
