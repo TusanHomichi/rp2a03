@@ -1,0 +1,85 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify tag matches Cargo.toml and CHANGELOG.md
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "Tag version ($TAG_VER) != Cargo.toml version ($CARGO_VER)" >&2
+            exit 1
+          fi
+          if ! grep -q "^## \[$TAG_VER\]" CHANGELOG.md; then
+            echo "CHANGELOG.md is missing a '## [$TAG_VER]' section" >&2
+            exit 1
+          fi
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target thumbv7em-none-eabihf
+      - run: rustup toolchain install 1.88.0 --profile minimal
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - run: cargo +stable check --locked --offline --lib --target thumbv7em-none-eabihf
+      - run: cargo +stable doc --locked --offline --no-deps
+      - run: cargo +stable test --locked --offline --all-targets
+      - run: cargo +stable test --locked --offline --doc
+      - run: cargo +1.88.0 test --locked --offline --all-targets
+      - run: cargo +1.88.0 test --locked --offline --doc
+      - run: cargo +stable package --locked --offline
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: Check if version is already on crates.io
+        id: check
+        run: |
+          CRATE="$(sed -n 's/^name = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if curl -sf -A "$CRATE-release-check/$TAG_VER" "https://crates.io/api/v1/crates/$CRATE/$TAG_VER" >/dev/null; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Authenticate with crates.io (Trusted Publishing)
+        if: steps.check.outputs.published != 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish to crates.io
+        if: steps.check.outputs.published != 'true'
+        run: cargo +stable publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - name: Extract changelog notes and create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          awk -v ver="$TAG_VER" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release_notes.md
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file release_notes.md
