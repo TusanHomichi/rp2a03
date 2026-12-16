@@ -255,8 +255,11 @@ impl PulseChannel {
         }
         let reload = u32::from(self.reload_cpu_cycles());
         let after = cycles - c;
-        let ticks = 1 + after / reload;
-        let rem = after % reload;
+        let (ticks, rem) = if after < reload {
+            (1, after)
+        } else {
+            (1 + after / reload, after % reload)
+        };
         self.duty_pos = (self.duty_pos.wrapping_add(ticks as u8)) & 7;
         self.timer_counter = (reload - rem) as u16;
     }
@@ -350,6 +353,61 @@ impl Default for NoiseChannel {
     }
 }
 
+static DMC_LUT: [f32; 128] = {
+    let mut table = [0.0_f32; 128];
+    let mut d = 0usize;
+    while d < 128 {
+        table[d] = TND_LUT[d * 20];
+        d += 1;
+    }
+    table
+};
+
+/// Compile-time GF(2) 15-bit LFSR jump table: advances any 15-bit LFSR state
+/// by a fixed power of steps in 2 table lookups + 1 XOR (100% bit-exact).
+struct LfsrJump {
+    lo: [u16; 256],
+    hi: [u16; 128],
+}
+
+impl LfsrJump {
+    #[inline(always)]
+    fn apply(&self, x: u16) -> u16 {
+        self.lo[usize::from(x & 0xFF)] ^ self.hi[usize::from((x >> 8) & 0x7F)]
+    }
+}
+
+const fn lfsr_step_n(mut x: u16, shift: u32, steps: u32) -> u16 {
+    let mut i = 0;
+    while i < steps {
+        let fb = (x ^ (x >> shift)) & 1;
+        x = (x >> 1) | (fb << 14);
+        i += 1;
+    }
+    x
+}
+
+const fn build_lfsr_jump(shift: u32, steps: u32) -> LfsrJump {
+    let mut lo = [0u16; 256];
+    let mut hi = [0u16; 128];
+    let mut i = 0usize;
+    while i < 256 {
+        lo[i] = lfsr_step_n(i as u16, shift, steps);
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 128 {
+        hi[j] = lfsr_step_n((j as u16) << 8, shift, steps);
+        j += 1;
+    }
+    LfsrJump { lo, hi }
+}
+
+static NOISE_M0_256: LfsrJump = build_lfsr_jump(1, 256);
+static NOISE_M0_16: LfsrJump = build_lfsr_jump(1, 16);
+static NOISE_M1_256: LfsrJump = build_lfsr_jump(6, 256);
+static NOISE_M1_16: LfsrJump = build_lfsr_jump(6, 16);
+
 impl NoiseChannel {
     #[inline(always)]
     fn period_cycles(&self, pal: bool) -> u16 {
@@ -378,39 +436,55 @@ impl NoiseChannel {
     }
 
     #[inline(always)]
-    fn skip_timer_counter(&mut self, cycles: u32, pal: bool) {
+    fn step_timer(&mut self, cycles: u32, pal: bool) {
         let c = u32::from(self.timer_counter);
         if cycles < c {
             self.timer_counter = (c - cycles) as u16;
             return;
         }
         let reload = u32::from(self.period_cycles(pal));
-        let rem = (cycles - c) % reload;
-        self.timer_counter = (reload - rem) as u16;
-    }
-
-    #[inline(always)]
-    fn clock_lfsr(&mut self) {
-        let tap = if self.mode {
-            (self.lfsr >> 6) & 1
+        let after = cycles - c;
+        let (mut ticks, rem) = if after < reload {
+            (1, after)
         } else {
-            (self.lfsr >> 1) & 1
+            (1 + after / reload, after % reload)
         };
-        let feedback = (self.lfsr & 1) ^ tap;
-        self.lfsr = (self.lfsr >> 1) | (feedback << 14);
-    }
+        self.timer_counter = (reload - rem) as u16;
 
-    #[inline(always)]
-    fn step_timer(&mut self, cycles: u32, pal: bool) {
-        let mut rem = cycles;
-        let mut c = u32::from(self.timer_counter);
-        let reload = u32::from(self.period_cycles(pal));
-        while rem >= c {
-            rem -= c;
-            self.clock_lfsr();
-            c = reload;
+        let mut lfsr = self.lfsr;
+        if !self.mode {
+            if ticks >= 32_767 {
+                ticks %= 32_767;
+            }
+            while ticks >= 256 {
+                lfsr = NOISE_M0_256.apply(lfsr);
+                ticks -= 256;
+            }
+            while ticks >= 16 {
+                lfsr = NOISE_M0_16.apply(lfsr);
+                ticks -= 16;
+            }
+            while ticks > 0 {
+                let fb = (lfsr ^ (lfsr >> 1)) & 1;
+                lfsr = (lfsr >> 1) | (fb << 14);
+                ticks -= 1;
+            }
+        } else {
+            while ticks >= 256 {
+                lfsr = NOISE_M1_256.apply(lfsr);
+                ticks -= 256;
+            }
+            while ticks >= 16 {
+                lfsr = NOISE_M1_16.apply(lfsr);
+                ticks -= 16;
+            }
+            while ticks > 0 {
+                let fb = (lfsr ^ (lfsr >> 6)) & 1;
+                lfsr = (lfsr >> 1) | (fb << 14);
+                ticks -= 1;
+            }
         }
-        self.timer_counter = (c - rem) as u16;
+        self.lfsr = lfsr;
     }
 }
 
@@ -677,16 +751,55 @@ impl Apu {
     }
 
     /// Drains any accumulated DMC DMA CPU stall cycles since the last check.
+    #[inline(always)]
     pub fn take_dmc_stall_cycles(&mut self) -> u32 {
         let s = self.dmc.pending_dma_stalls;
         self.dmc.pending_dma_stalls = 0;
         s
     }
 
+    /// Whether the DMC DMA reader has no remaining bytes to fetch.
+    #[inline(always)]
+    pub(crate) fn dmc_dma_idle(&self) -> bool {
+        self.dmc.bytes_remaining == 0
+    }
+
     /// Returns the current un-filtered non-linear mixed DAC level (`0.0..~1.0`).
     #[inline(always)]
     pub fn current_mix(&self) -> f32 {
         self.cached_mix
+    }
+
+    /// Current resting normalized BLIP group levels `[pulse, tri, noise, dmc]`.
+    #[inline]
+    pub(crate) fn current_group_levels(&self) -> [f32; 4] {
+        let p1 = if (self.mute_mask & 0x01) == 0 {
+            self.pulse1.output(true)
+        } else {
+            0
+        };
+        let p2 = if (self.mute_mask & 0x02) == 0 {
+            self.pulse2.output(false)
+        } else {
+            0
+        };
+        let dmc_bias_idx = if (self.mute_mask & 0x10) == 0 {
+            usize::from(self.dmc.output_level & 127) * 20
+        } else {
+            0
+        };
+        let dmc_base = TND_LUT[dmc_bias_idx];
+        let tri = if (self.mute_mask & 0x04) == 0 {
+            TND_LUT[usize::from(self.triangle.output()) * 55 + dmc_bias_idx] - dmc_base
+        } else {
+            0.0
+        };
+        let noise = if (self.mute_mask & 0x08) == 0 {
+            TND_LUT[usize::from(self.noise.output()) * 37 + dmc_bias_idx] - dmc_base
+        } else {
+            0.0
+        };
+        [PULSE_MIX_TABLE[usize::from(p1 + p2)], tri, noise, dmc_base]
     }
 
     /// Returns a read-only snapshot of all 5 core APU channels and IRQ flags.
@@ -1269,17 +1382,21 @@ impl Apu {
             }
             (true, false) => {
                 self.pulse2.step_timer(chunk);
+                let mut t = u32::from(self.pulse1.timer_counter);
+                if t > chunk {
+                    self.pulse1.timer_counter = (t - chunk) as u16;
+                    return;
+                }
                 let hi = PULSE_MIX_TABLE[usize::from(p1_vol)];
                 let reload = u32::from(self.pulse1.reload_cpu_cycles());
                 let step_q32 = u64::from(reload).wrapping_mul(blip.step_q32);
-                let mut t = u32::from(self.pulse1.timer_counter);
                 let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
                 let mut dp = self.pulse1.duty_pos & 7;
                 while t <= chunk {
                     dp = (dp + 1) & 7;
                     let new_lvl = if ((m1 >> dp) & 1) != 0 { hi } else { 0.0 };
                     if new_lvl != cur_lvl {
-                        blip.add_delta_q32(pos_q32, new_lvl - cur_lvl);
+                        blip.add_delta_q32_nonzero(pos_q32, new_lvl - cur_lvl);
                         cur_lvl = new_lvl;
                     }
                     t += reload;
@@ -1291,17 +1408,21 @@ impl Apu {
             }
             (false, true) => {
                 self.pulse1.step_timer(chunk);
+                let mut t = u32::from(self.pulse2.timer_counter);
+                if t > chunk {
+                    self.pulse2.timer_counter = (t - chunk) as u16;
+                    return;
+                }
                 let hi = PULSE_MIX_TABLE[usize::from(p2_vol)];
                 let reload = u32::from(self.pulse2.reload_cpu_cycles());
                 let step_q32 = u64::from(reload).wrapping_mul(blip.step_q32);
-                let mut t = u32::from(self.pulse2.timer_counter);
                 let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
                 let mut dp = self.pulse2.duty_pos & 7;
                 while t <= chunk {
                     dp = (dp + 1) & 7;
                     let new_lvl = if ((m2 >> dp) & 1) != 0 { hi } else { 0.0 };
                     if new_lvl != cur_lvl {
-                        blip.add_delta_q32(pos_q32, new_lvl - cur_lvl);
+                        blip.add_delta_q32_nonzero(pos_q32, new_lvl - cur_lvl);
                         cur_lvl = new_lvl;
                     }
                     t += reload;
@@ -1312,12 +1433,17 @@ impl Apu {
                 *last_pulse = cur_lvl;
             }
             (true, true) => {
+                let mut t1 = u32::from(self.pulse1.timer_counter);
+                let mut t2 = u32::from(self.pulse2.timer_counter);
+                if t1 > chunk && t2 > chunk {
+                    self.pulse1.timer_counter = (t1 - chunk) as u16;
+                    self.pulse2.timer_counter = (t2 - chunk) as u16;
+                    return;
+                }
                 let r1 = u32::from(self.pulse1.reload_cpu_cycles());
                 let r2 = u32::from(self.pulse2.reload_cpu_cycles());
                 let s1_q32 = u64::from(r1).wrapping_mul(blip.step_q32);
                 let s2_q32 = u64::from(r2).wrapping_mul(blip.step_q32);
-                let mut t1 = u32::from(self.pulse1.timer_counter);
-                let mut t2 = u32::from(self.pulse2.timer_counter);
                 let mut p1_q32 = blip.cycle_to_q32(cyc_off + t1);
                 let mut p2_q32 = blip.cycle_to_q32(cyc_off + t2);
                 let mut dp1 = self.pulse1.duty_pos & 7;
@@ -1332,7 +1458,7 @@ impl Apu {
                         if new_o1 != o1 {
                             o1 = new_o1;
                             let new_lvl = PULSE_MIX_TABLE[usize::from(o1 + o2)];
-                            blip.add_delta_q32(p1_q32, new_lvl - cur_lvl);
+                            blip.add_delta_q32_nonzero(p1_q32, new_lvl - cur_lvl);
                             cur_lvl = new_lvl;
                         }
                         t1 += r1;
@@ -1346,7 +1472,7 @@ impl Apu {
                         if new_o2 != o2 {
                             o2 = new_o2;
                             let new_lvl = PULSE_MIX_TABLE[usize::from(o1 + o2)];
-                            blip.add_delta_q32(p2_q32, new_lvl - cur_lvl);
+                            blip.add_delta_q32_nonzero(p2_q32, new_lvl - cur_lvl);
                             cur_lvl = new_lvl;
                         }
                         t2 += r2;
@@ -1388,9 +1514,13 @@ impl Apu {
             return;
         }
 
+        let mut t = u32::from(self.triangle.timer_counter);
+        if t > chunk {
+            self.triangle.timer_counter = (t - chunk) as u16;
+            return;
+        }
         let reload = u32::from(self.triangle.timer_period) + 1;
         let step_q32 = u64::from(reload).wrapping_mul(blip.step_q32);
-        let mut t = u32::from(self.triangle.timer_counter);
         let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
         let mut sp = self.triangle.step_pos & 31;
         while t <= chunk {
@@ -1398,7 +1528,7 @@ impl Apu {
             let val = TRIANGLE_TABLE[usize::from(sp)];
             let new_lvl = TND_LUT[usize::from(val) * 55 + dmc_bias_idx] - dmc_base;
             if new_lvl != cur_lvl {
-                blip.add_delta_q32(pos_q32, new_lvl - cur_lvl);
+                blip.add_delta_q32_nonzero(pos_q32, new_lvl - cur_lvl);
                 cur_lvl = new_lvl;
             }
             t += reload;
@@ -1438,32 +1568,79 @@ impl Apu {
         }
 
         if vol == 0 {
-            if self.noise.length_counter > 0 {
-                self.noise.step_timer(chunk, pal);
-            } else {
-                self.noise.skip_timer_counter(chunk, pal);
-            }
+            self.noise.step_timer(chunk, pal);
             return;
         }
 
+        let mut t = u32::from(self.noise.timer_counter);
+        if t > chunk {
+            self.noise.timer_counter = (t - chunk) as u16;
+            return;
+        }
         let reload = u32::from(self.noise.period_cycles(pal));
         let step_q32 = u64::from(reload).wrapping_mul(blip.step_q32);
-        let mut t = u32::from(self.noise.timer_counter);
         let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
         let mut lfsr = self.noise.lfsr;
-        let shift = if self.noise.mode { 6u32 } else { 1u32 };
         let neg_hi = -hi_lvl;
 
-        while t <= chunk {
-            let fb = (lfsr & 1) ^ ((lfsr >> shift) & 1);
-            lfsr = (lfsr >> 1) | (fb << 14);
-            let next_hi = (lfsr & 1) == 0;
-            if next_hi != is_hi {
-                blip.add_delta_q32(pos_q32, if next_hi { hi_lvl } else { neg_hi });
-                is_hi = next_hi;
+        if !self.noise.mode && reload <= 16 && step_q32 < (1u64 << 32) {
+            // Spectrally flat ultrasonic white noise (112–447 kHz): 100% branchless
+            // LFSR edge accumulation eliminates 50/50 random branch mispredictions,
+            // flushing once per host sample via 32-bit fractional carry!
+            blip.has_deltas = true;
+            let hi_div_65536 = hi_lvl * (1.0 / 65_536.0);
+            let mut cur_idx = ((pos_q32 >> 32) as usize).min(crate::resample_blep::BLIP_BLOCK);
+            let mut frac = pos_q32 as u32;
+            let step_u32 = step_q32 as u32;
+            let mut prev_bit = i32::from(is_hi);
+            let mut sum_sign = 0i32;
+            let mut sum_frac = 0i32;
+
+            let after = chunk - t;
+            let ticks = 1 + after / reload;
+            t += ticks * reload;
+
+            for _ in 0..ticks {
+                let fb = (lfsr ^ (lfsr >> 1)) & 1;
+                lfsr = (lfsr >> 1) | (fb << 14);
+                let cur_bit = 1 - i32::from(lfsr & 1);
+                let edge = cur_bit - prev_bit; // -1, 0, or +1 (zero random branches!)
+                prev_bit = cur_bit;
+                sum_sign += edge;
+                sum_frac += edge * i32::from((frac >> 16) as u16);
+
+                let (next_frac, carry) = frac.overflowing_add(step_u32);
+                frac = next_frac;
+                if carry {
+                    let d1 = (sum_frac as f32) * hi_div_65536;
+                    let base = (sum_sign as f32) * hi_lvl;
+                    blip.buf[cur_idx + 3] += base - d1;
+                    blip.buf[cur_idx + 4] += d1;
+                    sum_sign = 0;
+                    sum_frac = 0;
+                    cur_idx = (cur_idx + 1).min(crate::resample_blep::BLIP_BLOCK);
+                }
             }
-            t += reload;
-            pos_q32 = pos_q32.wrapping_add(step_q32);
+            if sum_sign != 0 || sum_frac != 0 {
+                let d1 = (sum_frac as f32) * hi_div_65536;
+                let base = (sum_sign as f32) * hi_lvl;
+                blip.buf[cur_idx + 3] += base - d1;
+                blip.buf[cur_idx + 4] += d1;
+            }
+            is_hi = prev_bit != 0;
+        } else {
+            let shift = if self.noise.mode { 6u32 } else { 1u32 };
+            while t <= chunk {
+                let fb = (lfsr ^ (lfsr >> shift)) & 1;
+                lfsr = (lfsr >> 1) | (fb << 14);
+                let next_hi = (lfsr & 1) == 0;
+                if next_hi != is_hi {
+                    blip.add_delta_q32_nonzero(pos_q32, if next_hi { hi_lvl } else { neg_hi });
+                    is_hi = next_hi;
+                }
+                t += reload;
+                pos_q32 = pos_q32.wrapping_add(step_q32);
+            }
         }
 
         self.noise.lfsr = lfsr;
@@ -1484,7 +1661,7 @@ impl Apu {
     ) {
         let unmuted = (self.mute_mask & 0x10) == 0;
         let mut cur_lvl = if unmuted {
-            TND_LUT[usize::from(self.dmc.output_level & 127) * 20]
+            DMC_LUT[usize::from(self.dmc.output_level & 127)]
         } else {
             0.0
         };
@@ -1500,9 +1677,13 @@ impl Apu {
             return;
         }
 
+        let mut t = u32::from(self.dmc.timer_counter);
+        if t > chunk {
+            self.dmc.timer_counter = (t - chunk) as u16;
+            return;
+        }
         let reload = u32::from(self.dmc.period_cycles(pal));
         let step_q32 = u64::from(reload).wrapping_mul(blip.step_q32);
-        let mut t = u32::from(self.dmc.timer_counter);
         let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
 
         // Hoist hot DMC state into CPU registers.
@@ -1523,8 +1704,8 @@ impl Apu {
                 }
                 shift_reg >>= 1;
                 if unmuted && out_level != prev {
-                    let new_lvl = TND_LUT[usize::from(out_level & 127) * 20];
-                    blip.add_delta_q32(pos_q32, new_lvl - cur_lvl);
+                    let new_lvl = DMC_LUT[usize::from(out_level & 127)];
+                    blip.add_delta_q32_nonzero(pos_q32, new_lvl - cur_lvl);
                     cur_lvl = new_lvl;
                 }
             }
@@ -1580,6 +1761,5 @@ impl Apu {
             cyc_off += chunk;
             cycles -= chunk;
         }
-        self.recompute_mix();
     }
 }

@@ -85,8 +85,69 @@ const fn build_eg_gain_table() -> [f32; 128] {
     table
 }
 
+/// Compile-time 1024-entry full sine wave in `[-2048, +2048]`.
+const fn build_sine_i16() -> [i16; 1024] {
+    const PI: f64 = core::f64::consts::PI;
+    let mut table = [0i16; 1024];
+    let mut i = 0usize;
+    while i < 1024 {
+        let mut x = (i as f64) * (2.0 * PI / 1024.0);
+        if x > PI {
+            x -= 2.0 * PI;
+        }
+        if x > PI * 0.5 {
+            x = PI - x;
+        } else if x < -PI * 0.5 {
+            x = -PI - x;
+        }
+        let x2 = x * x;
+        let s = x
+            * (1.0
+                - x2 * (1.0 / 6.0
+                    - x2 * (1.0 / 120.0
+                        - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362_880.0 - x2 / 39_916_800.0)))));
+        let scaled = s * 2048.0;
+        table[i] = if scaled >= 0.0 {
+            (scaled + 0.5) as i16
+        } else {
+            (scaled - 0.5) as i16
+        };
+        i += 1;
+    }
+    table
+}
+
+/// Compile-time 1024-entry half-sine wave (`max(0, sin)` in `[0, +2048]`).
+const fn build_half_sine_i16(full: &[i16; 1024]) -> [i16; 1024] {
+    let mut table = [0i16; 1024];
+    let mut i = 0usize;
+    while i < 1024 {
+        table[i] = if full[i] > 0 { full[i] } else { 0 };
+        i += 1;
+    }
+    table
+}
+
+/// 128-entry OPLL envelope gain table in Q12 (`0` = 4096, `127` = 0,
+/// 0.375 dB/step), padded to 256 entries with zeroes so `atten` needs no clamp!
+const fn build_eg_gain_u16() -> [u16; 256] {
+    const STEP: f64 = 0.957_745_683_566_494_3;
+    let mut table = [0u16; 256];
+    let mut amp = 1.0_f64;
+    let mut i = 0usize;
+    while i < 127 {
+        table[i] = (amp * 4096.0 + 0.5) as u16;
+        amp *= STEP;
+        i += 1;
+    }
+    table
+}
+
 static SINE_TABLE: [f32; 1024] = build_sine_table();
 static EG_GAIN: [f32; 128] = build_eg_gain_table();
+static SINE_I16: [i16; 1024] = build_sine_i16();
+static HALF_SINE_I16: [i16; 1024] = build_half_sine_i16(&SINE_I16);
+static EG_GAIN_U16: [u16; 256] = build_eg_gain_u16();
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum EgStage {
@@ -145,7 +206,11 @@ impl FmOp {
             (base << shift).min(127 << 16)
         };
 
-        let sl_target = (u32::from(sl) * 8).min(127) << 16;
+        let sl_target = if sl == 15 {
+            127 << 16
+        } else {
+            (u32::from(sl) * 8) << 16
+        };
         match self.eg_stage {
             EgStage::Off => self.eg_level = 127 << 16,
             EgStage::Attack => {
@@ -154,8 +219,8 @@ impl FmOp {
                     self.eg_stage = EgStage::Decay;
                 } else {
                     let step = rate_step(ar) << 2;
-                    let dec = ((self.eg_level >> 16) * step) >> 6;
-                    let dec = dec.max(step >> 2);
+                    let dec = ((self.eg_level >> 16) * step) >> 3;
+                    let dec = dec.max(step >> 1);
                     if self.eg_level <= dec {
                         self.eg_level = 0;
                         self.eg_stage = EgStage::Decay;
@@ -165,7 +230,7 @@ impl FmOp {
                 }
             }
             EgStage::Decay => {
-                let inc = rate_step(dr) >> 2;
+                let inc = rate_step(dr);
                 self.eg_level = (self.eg_level + inc).min(127 << 16);
                 if self.eg_level >= sl_target {
                     self.eg_level = sl_target;
@@ -174,7 +239,7 @@ impl FmOp {
             }
             EgStage::Sustain => {
                 if !eg_sustained {
-                    let inc = rate_step(rr) >> 2;
+                    let inc = rate_step(rr);
                     self.eg_level = (self.eg_level + inc).min(127 << 16);
                     if self.eg_level >= (127 << 16) {
                         self.eg_stage = EgStage::Off;
@@ -189,7 +254,7 @@ impl FmOp {
                 } else {
                     7
                 };
-                let inc = rate_step(rel_rate) >> 2;
+                let inc = rate_step(rel_rate);
                 self.eg_level = (self.eg_level + inc).min(127 << 16);
                 if self.eg_level >= (127 << 16) {
                     self.eg_stage = EgStage::Off;
@@ -446,8 +511,11 @@ impl Vrc7Audio {
         self.last_out
     }
 
-    /// Block-batched VRC7 renderer: pre-unpacks patch and channel parameters
-    /// once per block and skips inactive voices completely.
+    /// Channel-outer, integer-arithmetic block-batched VRC7 renderer:
+    /// precomputes per-voice EG increments once per block, keeps each voice's
+    /// 2-operator FM state in CPU registers across all samples in the block,
+    /// eliminates waveform branches via `SINE_I16`/`HALF_SINE_I16`, and skips
+    /// inactive voices completely.
     #[inline]
     pub(crate) fn render_blip(
         &mut self,
@@ -474,216 +542,346 @@ impl Vrc7Audio {
             return;
         }
 
-        #[derive(Clone, Copy, Default)]
-        struct PreCh {
-            ch_idx: u8,
-            muted: bool,
-            sustain: bool,
-            mod_am: bool,
-            mod_pm: bool,
-            mod_eg_sus: bool,
-            mod_half_sine: bool,
-            car_am: bool,
-            car_pm: bool,
-            car_eg_sus: bool,
-            car_half_sine: bool,
-            mod_mult: u32,
-            car_mult: u32,
-            base_inc: u32,
-            mod_inc_static: u32,
-            car_inc_static: u32,
-            mod_base_atten: u32,
-            car_base_atten: u32,
-            mod_ksr_off: u8,
-            car_ksr_off: u8,
-            ar_dr_mod: u8,
-            sl_rr_mod: u8,
-            ar_dr_car: u8,
-            sl_rr_car: u8,
-            fb_scale: f32,
-        }
+        let first_t = self.div_rem;
+        let total_samples = (1 + (cycles - first_t) / SAMPLE_DIVIDER) as usize;
+        let end_div_rem = first_t + (total_samples as u32) * SAMPLE_DIVIDER - cycles;
 
-        let mut active = [PreCh::default(); 6];
-        let mut active_len = 0usize;
-        let mut any_pm = false;
+        // Process in sub-chunks of up to 256 VRC7 samples (~9,216 CPU cycles)
+        // on the stack so channel-outer loops stay 100% L1-cache-resident.
+        const VRC7_CHUNK: usize = 256;
+        let mut mix_buf = [0i32; VRC7_CHUNK];
+        let mut am_buf = [0u32; VRC7_CHUNK];
+        let mut pm_buf = [0i32; VRC7_CHUNK];
 
-        for ch_idx in 0..6usize {
-            let c = &self.channels[ch_idx];
-            if !c.key_on && c.car_op.eg_stage == EgStage::Off {
-                continue;
+        #[inline(always)]
+        fn calc_rate_step(rate: u8, ksr_offset: u8) -> u32 {
+            if rate == 0 {
+                return 0;
             }
-            let patch = if c.inst == 0 {
-                self.custom_patch
-            } else {
-                VRC7_PATCHES[usize::from(c.inst & 0x0F)]
-            };
-            let mod_pm = (patch[0] & 0x40) != 0;
-            let car_pm = (patch[1] & 0x40) != 0;
-            any_pm |= mod_pm || car_pm;
-
-            let mod_mult = MULT_2X[usize::from(patch[0] & 0x0F)];
-            let car_mult = MULT_2X[usize::from(patch[1] & 0x0F)];
-            let mod_ksl_shift = (patch[2] >> 6) & 3;
-            let mod_tl = u32::from(patch[2] & 0x3F) * 2;
-            let car_ksl_shift = (patch[3] >> 6) & 3;
-            let fb_level = patch[3] & 0x07;
-            let key_code = (c.block << 1) | ((c.fnum >> 8) as u8 & 1);
-            let ksl_base = i32::from(KSL_TABLE[usize::from((c.fnum >> 5) & 0x0F)])
-                - 16 * (7 - i32::from(c.block));
-            let ksl_atten = |shift: u8| -> u32 {
-                if shift == 0 || ksl_base <= 0 {
-                    0
-                } else {
-                    (ksl_base as u32) >> (3 - shift)
-                }
-            };
-            let base_inc = u32::from(c.fnum) << c.block;
-
-            active[active_len] = PreCh {
-                ch_idx: ch_idx as u8,
-                muted: (self.mute_mask & (1u8 << ch_idx)) != 0,
-                sustain: c.sustain,
-                mod_am: (patch[0] & 0x80) != 0,
-                mod_pm,
-                mod_eg_sus: (patch[0] & 0x20) != 0,
-                mod_half_sine: (patch[3] & 0x08) != 0,
-                car_am: (patch[1] & 0x80) != 0,
-                car_pm,
-                car_eg_sus: (patch[1] & 0x20) != 0,
-                car_half_sine: (patch[3] & 0x10) != 0,
-                mod_mult,
-                car_mult,
-                base_inc,
-                mod_inc_static: (base_inc * mod_mult) >> 1,
-                car_inc_static: (base_inc * car_mult) >> 1,
-                mod_base_atten: mod_tl + ksl_atten(mod_ksl_shift),
-                car_base_atten: u32::from(c.vol) * 8 + ksl_atten(car_ksl_shift),
-                mod_ksr_off: if (patch[0] & 0x10) != 0 {
-                    key_code
-                } else {
-                    key_code >> 2
-                },
-                car_ksr_off: if (patch[1] & 0x10) != 0 {
-                    key_code
-                } else {
-                    key_code >> 2
-                },
-                ar_dr_mod: patch[4],
-                sl_rr_mod: patch[6],
-                ar_dr_car: patch[5],
-                sl_rr_car: patch[7],
-                fb_scale: if fb_level == 0 {
-                    0.0
-                } else {
-                    0.5 * ((1u32 << fb_level) as f32) * (1024.0 / 32.0)
-                },
-            };
-            active_len += 1;
+            let r = (u32::from(rate) * 4 + u32::from(ksr_offset)).min(63);
+            let shift = r >> 2;
+            let base = 4 + (r & 3);
+            (base << shift).min(127 << 16)
         }
 
         let step_q32 = u64::from(SAMPLE_DIVIDER).wrapping_mul(blip.step_q32);
-        let mut t = self.div_rem;
+        let mut t = first_t;
         let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
+        let mut done = 0usize;
 
-        while t <= cycles {
-            self.lfo_phase = self.lfo_phase.wrapping_add(1);
-            let p = ((self.lfo_phase >> 7) & 0xFF) as i32;
-            let tri = if p < 128 { p } else { 255 - p };
-            let am_lfo = ((tri * 12) >> 7) as u32;
-            let pm_lfo = if any_pm {
-                SINE_TABLE[((self.lfo_phase >> 5) & 1023) as usize] * 0.008
-            } else {
-                0.0
-            };
+        while done < total_samples {
+            let n = (total_samples - done).min(VRC7_CHUNK);
+            mix_buf[..n].fill(0);
 
-            let mut mix = 0.0_f32;
-            for pre in &active[..active_len] {
-                let c = &mut self.channels[usize::from(pre.ch_idx)];
-                let (mod_inc, car_inc) = if pre.mod_pm || pre.car_pm {
-                    let pm_delta = ((pre.base_inc as f32) * pm_lfo) as i32;
-                    let mi = if pre.mod_pm {
-                        (((pre.base_inc as i32 + pm_delta).max(0) as u32) * pre.mod_mult) >> 1
-                    } else {
-                        pre.mod_inc_static
-                    };
-                    let ci = if pre.car_pm {
-                        (((pre.base_inc as i32 + pm_delta).max(0) as u32) * pre.car_mult) >> 1
-                    } else {
-                        pre.car_inc_static
-                    };
-                    (mi, ci)
+            // Advance shared AM/PM LFO once for all 6 voices.
+            let mut lfo = self.lfo_phase;
+            for i in 0..n {
+                lfo = lfo.wrapping_add(1);
+                let p = ((lfo >> 7) & 0xFF) as i32;
+                let tri = if p < 128 { p } else { 255 - p };
+                am_buf[i] = ((tri * 12) >> 7) as u32;
+                // pm_buf in Q15 (~0.008 * 32768 = 262.144 -> sin_i16 * 262 >> 11)
+                pm_buf[i] = (i32::from(SINE_I16[((lfo >> 5) & 1023) as usize]) * 262) >> 11;
+            }
+            self.lfo_phase = lfo;
+
+            for ch_idx in 0..6usize {
+                let c = &mut self.channels[ch_idx];
+                if !c.key_on && c.car_op.eg_stage == EgStage::Off {
+                    continue;
+                }
+                let patch = if c.inst == 0 {
+                    self.custom_patch
                 } else {
-                    (pre.mod_inc_static, pre.car_inc_static)
+                    VRC7_PATCHES[usize::from(c.inst & 0x0F)]
                 };
 
-                if !(c.mod_op.eg_stage == EgStage::Off
-                    || (c.mod_op.eg_stage == EgStage::Sustain && pre.mod_eg_sus))
-                {
-                    c.mod_op.step_eg(
-                        pre.ar_dr_mod,
-                        pre.sl_rr_mod,
-                        pre.mod_eg_sus,
-                        pre.sustain,
-                        pre.mod_ksr_off,
-                    );
-                }
-                if !(c.car_op.eg_stage == EgStage::Off
-                    || (c.car_op.eg_stage == EgStage::Sustain && pre.car_eg_sus))
-                {
-                    c.car_op.step_eg(
-                        pre.ar_dr_car,
-                        pre.sl_rr_car,
-                        pre.car_eg_sus,
-                        pre.sustain,
-                        pre.car_ksr_off,
-                    );
-                }
+                let mod_am = (patch[0] & 0x80) != 0;
+                let mod_pm = (patch[0] & 0x40) != 0;
+                let mod_eg_sus = (patch[0] & 0x20) != 0;
+                let mod_mult = MULT_2X[usize::from(patch[0] & 0x0F)];
 
-                c.mod_op.phase = c.mod_op.phase.wrapping_add(mod_inc) & 0x7_FFFF;
-                let fb = if pre.fb_scale == 0.0 {
+                let car_am = (patch[1] & 0x80) != 0;
+                let car_pm = (patch[1] & 0x40) != 0;
+                let car_eg_sus = (patch[1] & 0x20) != 0;
+                let car_mult = MULT_2X[usize::from(patch[1] & 0x0F)];
+
+                let mod_ksl_shift = (patch[2] >> 6) & 3;
+                let mod_tl = u32::from(patch[2] & 0x3F) * 2;
+                let car_ksl_shift = (patch[3] >> 6) & 3;
+                let fb_level = patch[3] & 0x07;
+
+                let key_code = (c.block << 1) | ((c.fnum >> 8) as u8 & 1);
+                let mod_ksr_off = if (patch[0] & 0x10) != 0 {
+                    key_code
+                } else {
+                    key_code >> 2
+                };
+                let car_ksr_off = if (patch[1] & 0x10) != 0 {
+                    key_code
+                } else {
+                    key_code >> 2
+                };
+                let ksl_base = i32::from(KSL_TABLE[usize::from((c.fnum >> 5) & 0x0F)])
+                    - 16 * (7 - i32::from(c.block));
+                let ksl_atten = |shift: u8| -> u32 {
+                    if shift == 0 || ksl_base <= 0 {
+                        0
+                    } else {
+                        (ksl_base as u32) >> (3 - shift)
+                    }
+                };
+                let mod_base_atten = mod_tl + ksl_atten(mod_ksl_shift);
+                let car_base_atten = u32::from(c.vol) * 8 + ksl_atten(car_ksl_shift);
+
+                let base_inc = u32::from(c.fnum) << c.block;
+                let mod_inc_static = (base_inc * mod_mult) >> 1;
+                let car_inc_static = (base_inc * car_mult) >> 1;
+
+                // Precompute operator EG rates once for the entire chunk!
+                let mod_ar = patch[4] >> 4;
+                let mod_atk_step = calc_rate_step(mod_ar, mod_ksr_off) << 2;
+                let mod_dec_inc = calc_rate_step(patch[4] & 0x0F, mod_ksr_off);
+                let mod_sl = patch[6] >> 4;
+                let mod_sl_target = if mod_sl == 15 {
+                    127 << 16
+                } else {
+                    (u32::from(mod_sl) * 8) << 16
+                };
+                let mod_rr = patch[6] & 0x0F;
+                let mod_sus_inc = if mod_eg_sus {
                     0
                 } else {
-                    ((c.mod_op.prev_out + c.mod_op.prev_out2) * pre.fb_scale) as i32
+                    calc_rate_step(mod_rr, mod_ksr_off)
                 };
-                let mod_idx = (((c.mod_op.phase >> 9) as i32) + fb) & 1023;
-                let mut mod_wave = SINE_TABLE[mod_idx as usize];
-                if pre.mod_half_sine && mod_wave < 0.0 {
-                    mod_wave = 0.0;
-                }
-                let mod_atten = ((c.mod_op.eg_level >> 16)
-                    + pre.mod_base_atten
-                    + if pre.mod_am { am_lfo } else { 0 })
-                .min(127) as usize;
-                let mod_out = mod_wave * EG_GAIN[mod_atten];
-                c.mod_op.prev_out2 = c.mod_op.prev_out;
-                c.mod_op.prev_out = mod_out;
+                let mod_rel_rate = if c.sustain {
+                    5
+                } else if mod_eg_sus {
+                    mod_rr
+                } else {
+                    7
+                };
+                let mod_rel_inc = calc_rate_step(mod_rel_rate, mod_ksr_off);
 
-                c.car_op.phase = c.car_op.phase.wrapping_add(car_inc) & 0x7_FFFF;
-                let car_idx = (((c.car_op.phase >> 9) as i32) + ((mod_out * 512.0) as i32)) & 1023;
-                let mut car_wave = SINE_TABLE[car_idx as usize];
-                if pre.car_half_sine && car_wave < 0.0 {
-                    car_wave = 0.0;
+                let car_ar = patch[5] >> 4;
+                let car_atk_step = calc_rate_step(car_ar, car_ksr_off) << 2;
+                let car_dec_inc = calc_rate_step(patch[5] & 0x0F, car_ksr_off);
+                let car_sl = patch[7] >> 4;
+                let car_sl_target = if car_sl == 15 {
+                    127 << 16
+                } else {
+                    (u32::from(car_sl) * 8) << 16
+                };
+                let car_rr = patch[7] & 0x0F;
+                let car_sus_inc = if car_eg_sus {
+                    0
+                } else {
+                    calc_rate_step(car_rr, car_ksr_off)
+                };
+                let car_rel_rate = if c.sustain {
+                    5
+                } else if car_eg_sus {
+                    car_rr
+                } else {
+                    7
+                };
+                let car_rel_inc = calc_rate_step(car_rel_rate, car_ksr_off);
+
+                let mod_sine: &[i16; 1024] = if (patch[3] & 0x08) != 0 {
+                    &HALF_SINE_I16
+                } else {
+                    &SINE_I16
+                };
+                let car_sine: &[i16; 1024] = if (patch[3] & 0x10) != 0 {
+                    &HALF_SINE_I16
+                } else {
+                    &SINE_I16
+                };
+                let muted = (self.mute_mask & (1u8 << ch_idx)) != 0;
+                let use_pm = mod_pm || car_pm;
+
+                // Hoist voice state into CPU registers for all `n` samples!
+                let mut m_phase = c.mod_op.phase;
+                let mut m_eg = c.mod_op.eg_level;
+                let mut m_stage = c.mod_op.eg_stage;
+                let mut m_prev1 = (c.mod_op.prev_out * 1024.0) as i32;
+                let mut m_prev2 = (c.mod_op.prev_out2 * 1024.0) as i32;
+
+                let mut c_phase = c.car_op.phase;
+                let mut c_eg = c.car_op.eg_level;
+                let mut c_stage = c.car_op.eg_stage;
+
+                for i in 0..n {
+                    // Modulator EG step
+                    match m_stage {
+                        EgStage::Off => {}
+                        EgStage::Sustain => {
+                            if mod_sus_inc != 0 {
+                                let next = m_eg + mod_sus_inc;
+                                if next >= (127 << 16) {
+                                    m_eg = 127 << 16;
+                                    m_stage = EgStage::Off;
+                                } else {
+                                    m_eg = next;
+                                }
+                            }
+                        }
+                        EgStage::Decay => {
+                            let next = m_eg + mod_dec_inc;
+                            if next >= mod_sl_target {
+                                m_eg = mod_sl_target;
+                                m_stage = EgStage::Sustain;
+                            } else {
+                                m_eg = next;
+                            }
+                        }
+                        EgStage::Attack => {
+                            if mod_ar == 0x0F {
+                                m_eg = 0;
+                                m_stage = EgStage::Decay;
+                            } else {
+                                let dec =
+                                    (((m_eg >> 16) * mod_atk_step) >> 3).max(mod_atk_step >> 1);
+                                if m_eg <= dec {
+                                    m_eg = 0;
+                                    m_stage = EgStage::Decay;
+                                } else {
+                                    m_eg -= dec;
+                                }
+                            }
+                        }
+                        EgStage::Release => {
+                            let next = m_eg + mod_rel_inc;
+                            if next >= (127 << 16) {
+                                m_eg = 127 << 16;
+                                m_stage = EgStage::Off;
+                            } else {
+                                m_eg = next;
+                            }
+                        }
+                    }
+
+                    // Carrier EG step
+                    match c_stage {
+                        EgStage::Off => {}
+                        EgStage::Sustain => {
+                            if car_sus_inc != 0 {
+                                let next = c_eg + car_sus_inc;
+                                if next >= (127 << 16) {
+                                    c_eg = 127 << 16;
+                                    c_stage = EgStage::Off;
+                                } else {
+                                    c_eg = next;
+                                }
+                            }
+                        }
+                        EgStage::Decay => {
+                            let next = c_eg + car_dec_inc;
+                            if next >= car_sl_target {
+                                c_eg = car_sl_target;
+                                c_stage = EgStage::Sustain;
+                            } else {
+                                c_eg = next;
+                            }
+                        }
+                        EgStage::Attack => {
+                            if car_ar == 0x0F {
+                                c_eg = 0;
+                                c_stage = EgStage::Decay;
+                            } else {
+                                let dec =
+                                    (((c_eg >> 16) * car_atk_step) >> 3).max(car_atk_step >> 1);
+                                if c_eg <= dec {
+                                    c_eg = 0;
+                                    c_stage = EgStage::Decay;
+                                } else {
+                                    c_eg -= dec;
+                                }
+                            }
+                        }
+                        EgStage::Release => {
+                            let next = c_eg + car_rel_inc;
+                            if next >= (127 << 16) {
+                                c_eg = 127 << 16;
+                                c_stage = EgStage::Off;
+                            } else {
+                                c_eg = next;
+                            }
+                        }
+                    }
+
+                    let (mi, ci) = if use_pm {
+                        let pm_delta = ((base_inc as i32) * pm_buf[i]) >> 15;
+                        let m_inc = if mod_pm {
+                            (((base_inc as i32 + pm_delta).max(0) as u32) * mod_mult) >> 1
+                        } else {
+                            mod_inc_static
+                        };
+                        let c_inc = if car_pm {
+                            (((base_inc as i32 + pm_delta).max(0) as u32) * car_mult) >> 1
+                        } else {
+                            car_inc_static
+                        };
+                        (m_inc, c_inc)
+                    } else {
+                        (mod_inc_static, car_inc_static)
+                    };
+
+                    // Modulator phase + integer feedback
+                    m_phase = m_phase.wrapping_add(mi) & 0x7_FFFF;
+                    let fb = if fb_level == 0 {
+                        0
+                    } else {
+                        (m_prev1 + m_prev2) >> (7 - fb_level)
+                    };
+                    let mod_idx = (((m_phase >> 9) as i32) + fb) & 1023;
+                    let mod_wave = i32::from(mod_sine[mod_idx as usize]);
+                    let mod_atten =
+                        ((m_eg >> 16) + mod_base_atten + if mod_am { am_buf[i] } else { 0 })
+                            .min(255) as usize;
+                    // mod_out in [-1024..=+1024] (Q10)
+                    let mod_out = (mod_wave * i32::from(EG_GAIN_U16[mod_atten])) >> 13;
+                    m_prev2 = m_prev1;
+                    m_prev1 = mod_out;
+
+                    // Carrier phase + integer FM
+                    c_phase = c_phase.wrapping_add(ci) & 0x7_FFFF;
+                    let car_idx = (((c_phase >> 9) as i32) + (mod_out >> 1)) & 1023;
+                    let car_wave = i32::from(car_sine[car_idx as usize]);
+                    let car_atten =
+                        ((c_eg >> 16) + car_base_atten + if car_am { am_buf[i] } else { 0 })
+                            .min(255) as usize;
+                    if !muted {
+                        // car_out in [-2048..=+2048] (Q11)
+                        mix_buf[i] += (car_wave * i32::from(EG_GAIN_U16[car_atten])) >> 12;
+                    }
                 }
-                let car_atten = ((c.car_op.eg_level >> 16)
-                    + pre.car_base_atten
-                    + if pre.car_am { am_lfo } else { 0 })
-                .min(127) as usize;
-                if !pre.muted {
-                    mix += car_wave * EG_GAIN[car_atten];
-                }
+
+                c.mod_op.phase = m_phase;
+                c.mod_op.eg_level = m_eg;
+                c.mod_op.eg_stage = m_stage;
+                c.mod_op.prev_out = (m_prev1 as f32) * (1.0 / 1024.0);
+                c.mod_op.prev_out2 = (m_prev2 as f32) * (1.0 / 1024.0);
+                c.car_op.phase = c_phase;
+                c.car_op.eg_level = c_eg;
+                c.car_op.eg_stage = c_stage;
             }
 
-            let new_lvl = mix * 0.14;
-            if new_lvl != cur_lvl {
-                blip.add_delta_q32(pos_q32, new_lvl - cur_lvl);
-                cur_lvl = new_lvl;
+            // Emit summed chunk into BlipBlock!
+            const VRC7_MIX_SCALE: f32 = 0.14 / 2048.0;
+            for &m in &mix_buf[..n] {
+                let new_lvl = (m as f32) * VRC7_MIX_SCALE;
+                if new_lvl != cur_lvl {
+                    blip.add_delta_q32(pos_q32, new_lvl - cur_lvl);
+                    cur_lvl = new_lvl;
+                }
+                t += SAMPLE_DIVIDER;
+                pos_q32 = pos_q32.wrapping_add(step_q32);
             }
-
-            t += SAMPLE_DIVIDER;
-            pos_q32 = pos_q32.wrapping_add(step_q32);
+            done += n;
         }
-
-        self.div_rem = t - cycles;
+        let _ = t;
+        self.div_rem = end_div_rem;
         self.last_out = cur_lvl;
         *last_lvl = cur_lvl;
     }

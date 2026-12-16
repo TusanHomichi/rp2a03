@@ -262,22 +262,18 @@ impl N163Audio {
             let mut last_raw = self.chan_out[slot_usize] as i32;
             let mut ch_lvl = (last_raw as f32) * scale;
             let mut t = first_t;
-            let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
+
+            // Precompute the 16 possible scaled sample levels so each transition
+            // is a single array load (no int->float conversion or multiply!).
+            let mut lvl_lut = [0.0_f32; 16];
+            for (i, slot_lvl) in lvl_lut.iter_mut().enumerate() {
+                *slot_lvl = ((i as i32 - 8) as f32) * vol_scale;
+            }
 
             // Division-free phase-skipping loop when freq < 0x10000: jump
             // straight to the next wavetable sample boundary!
             if freq < 0x1_0000 {
                 let first_ticks = (0x1_0000 - (phase & 0xFFFF)).div_ceil(freq).max(1);
-                let step_lo = (0x1_0000 / freq).max(1);
-                let step_hi = step_lo + 1;
-                let lo_phase = freq.wrapping_mul(step_lo);
-                let hi_phase = freq.wrapping_mul(step_hi);
-                let thresh = 0x1_0000u32.saturating_sub(lo_phase);
-                let lo_cyc = step_lo * period;
-                let hi_cyc = step_hi * period;
-                let lo_q32 = u64::from(lo_cyc).wrapping_mul(blip.step_q32);
-                let hi_q32 = u64::from(hi_cyc).wrapping_mul(blip.step_q32);
-
                 let first_edge_t = t + (first_ticks - 1) * period;
                 if first_edge_t > cycles {
                     let rem_ticks = 1 + (cycles - t) / period;
@@ -286,8 +282,18 @@ impl N163Audio {
                         phase %= wave_len;
                     }
                 } else {
+                    let step_lo = (0x1_0000 / freq).max(1);
+                    let step_hi = step_lo + 1;
+                    let lo_phase = freq.wrapping_mul(step_lo);
+                    let hi_phase = freq.wrapping_mul(step_hi);
+                    let thresh = 0x1_0000u32.saturating_sub(lo_phase);
+                    let lo_cyc = step_lo * period;
+                    let hi_cyc = step_hi * period;
+                    let lo_q32 = u64::from(lo_cyc).wrapping_mul(blip.step_q32);
+                    let hi_q32 = u64::from(hi_cyc).wrapping_mul(blip.step_q32);
+
                     t = first_edge_t;
-                    pos_q32 = blip.cycle_to_q32(cyc_off + t);
+                    let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
                     phase = phase.wrapping_add(freq * first_ticks);
                     if wave_len > 0 && phase >= wave_len {
                         phase -= wave_len;
@@ -297,21 +303,17 @@ impl N163Audio {
                     }
                     loop {
                         let sample_idx = ((phase >> 16) + wave_off) & 0xFF;
-                        let byte = self.ram[(sample_idx >> 1) as usize];
-                        let nibble = if (sample_idx & 1) == 0 {
-                            byte & 0x0F
-                        } else {
-                            byte >> 4
-                        };
-                        let centered = i32::from(nibble) - 8;
-                        let new_raw = centered * vol;
-                        if new_raw != last_raw {
-                            last_raw = new_raw;
-                            let new_lvl = (centered as f32) * vol_scale;
+                        let nibble = usize::from(
+                            (self.ram[(sample_idx >> 1) as usize] >> ((sample_idx & 1) << 2))
+                                & 0x0F,
+                        );
+                        let new_lvl = lvl_lut[nibble];
+                        if new_lvl != ch_lvl {
                             let d = new_lvl - ch_lvl;
-                            blip.add_delta_q32(pos_q32, d);
+                            blip.add_delta_q32_nonzero(pos_q32, d);
                             ch_lvl = new_lvl;
                             total += d;
+                            last_raw = (nibble as i32 - 8) * vol;
                         }
 
                         let rem = phase & 0xFFFF;
@@ -340,6 +342,7 @@ impl N163Audio {
                     }
                 }
             } else {
+                let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
                 while t <= cycles {
                     phase = phase.wrapping_add(freq);
                     if wave_len > 0 && phase >= wave_len {
@@ -349,21 +352,16 @@ impl N163Audio {
                         }
                     }
                     let sample_idx = ((phase >> 16) + wave_off) & 0xFF;
-                    let byte = self.ram[(sample_idx >> 1) as usize];
-                    let nibble = if (sample_idx & 1) == 0 {
-                        byte & 0x0F
-                    } else {
-                        byte >> 4
-                    };
-                    let centered = i32::from(nibble) - 8;
-                    let new_raw = centered * vol;
-                    if new_raw != last_raw {
-                        last_raw = new_raw;
-                        let new_lvl = (centered as f32) * vol_scale;
+                    let nibble = usize::from(
+                        (self.ram[(sample_idx >> 1) as usize] >> ((sample_idx & 1) << 2)) & 0x0F,
+                    );
+                    let new_lvl = lvl_lut[nibble];
+                    if new_lvl != ch_lvl {
                         let d = new_lvl - ch_lvl;
-                        blip.add_delta_q32(pos_q32, d);
+                        blip.add_delta_q32_nonzero(pos_q32, d);
                         ch_lvl = new_lvl;
                         total += d;
+                        last_raw = (nibble as i32 - 8) * vol;
                     }
                     t += period;
                     pos_q32 = pos_q32.wrapping_add(step_q32);

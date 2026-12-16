@@ -1,16 +1,16 @@
 //! Event-driven polyphase band-limited impulse (BLIP) resampler for the
 //! 1.789773 MHz / 1.662607 MHz RP2A03/RP2A07 audio clock (`#![no_std]`).
 //!
-//! Uses a cache-line-aligned 128-phase × 16-tap Blackman-windowed `f32` sinc
-//! impulse table (64 bytes per phase row, auto-vectorizing directly to 4 SSE2
-//! `mulps`/`addps` ops on baseline x86-64 and 2 AVX2 FMAs) with exact `i64`
+//! Uses a 16-byte-aligned 128-phase × 8-tap Blackman-windowed `f32` sinc
+//! impulse table (32 bytes per phase row, auto-vectorizing directly to 2 SSE2
+//! `mulps`/`addps` ops on baseline x86-64 and 1 AVX2 FMA) with exact `i64`
 //! zero-drift rational timing and commutative block-batched delta accumulation.
 
 /// Resampling quality mode for converting CPU-clocked APU output to host PCM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ResampleMode {
-    /// Event-driven 128-phase × 16-tap Blackman-windowed sinc BLIP resampler
-    /// (>70 dB alias rejection, sub-cycle step placement).
+    /// Event-driven 128-phase × 8-tap Blackman-windowed sinc BLIP resampler
+    /// (sub-cycle step placement, zero DC drift).
     #[default]
     BandLimited,
     /// Exact cycle-weighted boxcar integration over each host sample window.
@@ -19,8 +19,8 @@ pub enum ResampleMode {
     Nearest,
 }
 
-pub(crate) const BLIP_TAPS: usize = 12;
-pub(crate) const BLIP_BLOCK: usize = 512;
+pub(crate) const BLIP_TAPS: usize = 8;
+pub(crate) const BLIP_BLOCK: usize = 1024;
 const BLIP_PHASE_BITS: u32 = 7;
 const BLIP_PHASES: usize = 1 << BLIP_PHASE_BITS;
 
@@ -56,13 +56,13 @@ const fn const_cos(x: f64) -> f64 {
 #[repr(align(16))]
 struct AlignedKernel([[f32; BLIP_TAPS]; BLIP_PHASES]);
 
-/// Generates `BLIP_PHASES` rows of 12-tap Blackman-windowed sinc impulse bins,
+/// Generates `BLIP_PHASES` rows of 8-tap Blackman-windowed sinc impulse bins,
 /// normalized so each phase sums to `1.0`.
 const fn build_blip_kernel() -> AlignedKernel {
     const PI: f64 = core::f64::consts::PI;
-    const CUTOFF: f64 = 0.88;
-    const HALF_WIN: f64 = 5.5;
-    const WIN_WIDTH: f64 = 11.0;
+    const CUTOFF: f64 = 0.86;
+    const HALF_WIN: f64 = 3.5;
+    const WIN_WIDTH: f64 = 7.0;
     const INTEGRATE_STEPS: usize = 64;
 
     let mut table = [[0.0_f32; BLIP_TAPS]; BLIP_PHASES];
@@ -106,7 +106,7 @@ const fn build_blip_kernel() -> AlignedKernel {
             sum_f32 += v as f64;
             k += 1;
         }
-        let center = if frac < 0.5 { 5 } else { 6 };
+        let center = if frac < 0.5 { 3 } else { 4 };
         table[phase][center] = ((table[phase][center] as f64) + (1.0 - sum_f32)) as f32;
         phase += 1;
     }
@@ -130,7 +130,7 @@ pub(crate) struct BlipBlock {
 }
 
 impl BlipBlock {
-    /// Initializes a stack block seeded with the previous block's 12-tap tail.
+    /// Initializes a stack block seeded with the previous block's 8-tap tail.
     #[inline]
     pub(crate) fn new(len: usize, base_q32: u64, step_q32: u64, tail: &[f32; BLIP_TAPS]) -> Self {
         let mut buf = [0.0_f32; BLIP_BLOCK + BLIP_TAPS];
@@ -152,13 +152,10 @@ impl BlipBlock {
             .wrapping_add(u64::from(cycle_offset).wrapping_mul(self.step_q32))
     }
 
-    /// Injects a band-limited step of normalized amplitude `delta` at Q32
-    /// fractional sample position `pos_q32`.
+    /// Injects a non-zero band-limited step of normalized amplitude `delta` at
+    /// Q32 fractional sample position `pos_q32`.
     #[inline(always)]
-    pub(crate) fn add_delta_q32(&mut self, pos_q32: u64, delta: f32) {
-        if delta == 0.0 {
-            return;
-        }
+    pub(crate) fn add_delta_q32_nonzero(&mut self, pos_q32: u64, delta: f32) {
         self.has_deltas = true;
         let idx = ((pos_q32 >> 32) as usize).min(BLIP_BLOCK);
         let phase = ((pos_q32 >> (32 - BLIP_PHASE_BITS)) as usize) & (BLIP_PHASES - 1);
@@ -167,6 +164,16 @@ impl BlipBlock {
         for k in 0..BLIP_TAPS {
             dst[k] += delta * kernel[k];
         }
+    }
+
+    /// Injects a band-limited step of normalized amplitude `delta` at Q32
+    /// fractional sample position `pos_q32`.
+    #[inline(always)]
+    pub(crate) fn add_delta_q32(&mut self, pos_q32: u64, delta: f32) {
+        if delta == 0.0 {
+            return;
+        }
+        self.add_delta_q32_nonzero(pos_q32, delta);
     }
 
     /// Injects a band-limited step at CPU cycle offset `cycle_offset` within this block.
@@ -187,7 +194,7 @@ pub(crate) struct BlepResampler {
     pub(crate) phase: i64,
     /// Running BLIP integrator (`f64` for negligible drift across hours).
     pub(crate) integrator: f64,
-    /// 16-sample BLIP impulse overlap carried across block boundaries.
+    /// 8-sample BLIP impulse overlap carried across block boundaries.
     pub(crate) tail: [f32; BLIP_TAPS],
     /// Last emitted normalized levels `[pulse, triangle, noise, dmc]`.
     pub(crate) last_apu: [f32; 4],
@@ -268,7 +275,7 @@ impl BlepResampler {
     }
 
     /// Advances exact rational phase for a completed `BlipBlock` and saves its
-    /// 16-tap overlap tail for the next block.
+    /// 8-tap overlap tail for the next block.
     #[inline]
     pub(crate) fn finish_blip_block(
         &mut self,
@@ -355,9 +362,9 @@ mod tests {
         }
         assert!(samples[0].abs() < 0.01, "leading sample {}", samples[0]);
         assert!(
-            samples[5] > 0.35 && samples[5] < 0.85,
+            samples[3] > 0.35 && samples[3] < 0.85,
             "mid sample {}",
-            samples[5]
+            samples[3]
         );
         assert!(
             (samples[20] - 1.0).abs() < 1e-6,

@@ -6,22 +6,7 @@
 
 use crate::resample_blep::BlipBlock;
 
-/// 32-step YM2149 logarithmic DAC table (1.5 dB/step, 0 = silence, 31 = 1.0).
-const fn build_dac_table() -> [f32; 32] {
-    // 10^(-1.5 / 20) = 0.841395141645195
-    const STEP: f64 = 0.841_395_141_645_195;
-    let mut table = [0.0_f32; 32];
-    let mut amp = 1.0_f64;
-    let mut i = 31usize;
-    while i >= 1 {
-        table[i] = amp as f32;
-        amp *= STEP;
-        i -= 1;
-    }
-    table
-}
-
-/// Hardware-calibrated YM2149 DAC table (`* 0.22` relative to 2A03).
+/// Hardware-calibrated YM2149 DAC table (`* 0.22` relative to 2A03, 1.5 dB/step).
 const fn build_dac_scaled() -> [f32; 32] {
     const STEP: f64 = 0.841_395_141_645_195;
     let mut table = [0.0_f32; 32];
@@ -35,7 +20,6 @@ const fn build_dac_scaled() -> [f32; 32] {
     table
 }
 
-static YM2149_DAC: [f32; 32] = build_dac_table();
 static YM2149_DAC_SCALED: [f32; 32] = build_dac_scaled();
 
 /// Sunsoft 5B (YM2149 / AY-3-8910) 3-channel PSG expansion synthesizer.
@@ -237,11 +221,10 @@ impl Sunsoft5bAudio {
                     let v = reg & 0x0F;
                     if v == 0 { 0 } else { usize::from(v * 2 + 1) }
                 };
-                sum += YM2149_DAC[idx];
+                sum += YM2149_DAC_SCALED[idx];
             }
         }
-        // Calibrated to hardware Sunsoft 5B output balance relative to 2A03.
-        sum * 0.22
+        sum
     }
 
     #[inline]
@@ -297,8 +280,11 @@ impl Sunsoft5bAudio {
                         self.tone_counter[ch] = (tc - total_ticks) as u16;
                     } else {
                         let a = total_ticks - tc;
-                        let flips = 1 + a / period;
-                        let r = a % period;
+                        let (flips, r) = if a < period {
+                            (1, a)
+                        } else {
+                            (1 + a / period, a % period)
+                        };
                         if (flips & 1) != 0 {
                             self.tone_out[ch] = !self.tone_out[ch];
                         }
@@ -307,6 +293,10 @@ impl Sunsoft5bAudio {
                     continue;
                 }
 
+                if tc > total_ticks {
+                    self.tone_counter[ch] = (tc - total_ticks) as u16;
+                    continue;
+                }
                 let mut tick = tc;
                 let mut high = self.tone_out[ch];
                 let step_q32 = u64::from(period * 16).wrapping_mul(blip.step_q32);
@@ -314,7 +304,7 @@ impl Sunsoft5bAudio {
                 while tick <= total_ticks {
                     high = !high;
                     let d = if high { amp } else { -amp };
-                    blip.add_delta_q32(pos_q32, d);
+                    blip.add_delta_q32_nonzero(pos_q32, d);
                     total += d;
                     tick += period;
                     pos_q32 = pos_q32.wrapping_add(step_q32);
@@ -327,19 +317,86 @@ impl Sunsoft5bAudio {
             if total_ticks < nc {
                 self.noise_counter = (nc - total_ticks) as u8;
             } else {
-                let r = (total_ticks - nc) % np;
+                let a = total_ticks - nc;
+                let r = if a < np { a } else { a % np };
                 self.noise_counter = (np - r) as u8;
             }
             *last_lvl = total;
             return;
         }
 
+        // Hoist per-channel periods, mixer enables, and fixed amplitudes once
+        // per block so the active-envelope/noise loop avoids `output()` calls
+        // and integer divisions completely.
+        let periods = [
+            self.tone_period(0),
+            self.tone_period(1),
+            self.tone_period(2),
+        ];
+        let noise_p = self.noise_period().saturating_mul(2);
+        let env_p = self.env_period();
+        let shape = self.regs[13] & 0x0F;
+        let active_mask = (!self.mute_mask) & 0x07;
+        let use_env = [
+            (self.regs[8] & 0x10) != 0,
+            (self.regs[9] & 0x10) != 0,
+            (self.regs[10] & 0x10) != 0,
+        ];
+        let fixed_amp = [
+            if (active_mask & 1) == 0 || use_env[0] {
+                0.0
+            } else {
+                let v = self.regs[8] & 0x0F;
+                if v == 0 {
+                    0.0
+                } else {
+                    YM2149_DAC_SCALED[usize::from(v * 2 + 1)]
+                }
+            },
+            if (active_mask & 2) == 0 || use_env[1] {
+                0.0
+            } else {
+                let v = self.regs[9] & 0x0F;
+                if v == 0 {
+                    0.0
+                } else {
+                    YM2149_DAC_SCALED[usize::from(v * 2 + 1)]
+                }
+            },
+            if (active_mask & 4) == 0 || use_env[2] {
+                0.0
+            } else {
+                let v = self.regs[10] & 0x0F;
+                if v == 0 {
+                    0.0
+                } else {
+                    YM2149_DAC_SCALED[usize::from(v * 2 + 1)]
+                }
+            },
+        ];
+
+        // When noise is muted on all channels, advance `noise_counter` once in O(1)!
+        if !any_noise {
+            let nc = u32::from(self.noise_counter);
+            let np = u32::from(noise_p);
+            if total_ticks < nc {
+                self.noise_counter = (nc - total_ticks) as u8;
+            } else {
+                let a = total_ticks - nc;
+                let r = if a < np { a } else { a % np };
+                self.noise_counter = (np - r) as u8;
+            }
+        }
+
+        let mut env_amp = YM2149_DAC_SCALED[usize::from(self.env_level & 31)];
+        let step16_q32 = 16u64.wrapping_mul(blip.step_q32);
+        let base_q32 = blip.cycle_to_q32(cyc_off + pre);
         let mut tick = 0u32;
         while tick < total_ticks {
-            let mut jump = total_ticks - tick;
-            for &tc in &self.tone_counter {
-                jump = jump.min(u32::from(tc));
-            }
+            let mut jump = (total_ticks - tick)
+                .min(u32::from(self.tone_counter[0]))
+                .min(u32::from(self.tone_counter[1]))
+                .min(u32::from(self.tone_counter[2]));
             if any_noise {
                 jump = jump.min(u32::from(self.noise_counter));
             }
@@ -352,34 +409,26 @@ impl Sunsoft5bAudio {
             for ch in 0..3 {
                 let tc = u32::from(self.tone_counter[ch]);
                 if tc <= jump {
-                    self.tone_counter[ch] = self.tone_period(ch);
+                    self.tone_counter[ch] = periods[ch];
                     self.tone_out[ch] = !self.tone_out[ch];
                 } else {
                     self.tone_counter[ch] = (tc - jump) as u16;
                 }
             }
-            let nc = u32::from(self.noise_counter);
             if any_noise {
+                let nc = u32::from(self.noise_counter);
                 if nc <= jump {
-                    self.noise_counter = self.noise_period().saturating_mul(2);
+                    self.noise_counter = noise_p;
                     let fb = (self.noise_lfsr ^ (self.noise_lfsr >> 3)) & 1;
                     self.noise_lfsr = (self.noise_lfsr >> 1) | (fb << 16);
                 } else {
                     self.noise_counter = (nc - jump) as u8;
                 }
-            } else {
-                let np = u32::from(self.noise_period().saturating_mul(2));
-                if jump < nc {
-                    self.noise_counter = (nc - jump) as u8;
-                } else {
-                    let r = (jump - nc) % np;
-                    self.noise_counter = (np - r) as u8;
-                }
             }
             if !self.env_holding {
                 let ec = u32::from(self.env_counter);
                 if ec <= jump {
-                    self.env_counter = self.env_period();
+                    self.env_counter = env_p;
                     if self.env_step < 31 {
                         self.env_step += 1;
                         self.env_level = if self.env_attack {
@@ -388,7 +437,6 @@ impl Sunsoft5bAudio {
                             31 - self.env_step
                         };
                     } else {
-                        let shape = self.regs[13] & 0x0F;
                         let cont = (shape & 0x08) != 0;
                         let alt = (shape & 0x02) != 0;
                         let hold = (shape & 0x01) != 0;
@@ -406,14 +454,25 @@ impl Sunsoft5bAudio {
                             self.env_level = if self.env_attack { 0 } else { 31 };
                         }
                     }
+                    env_amp = YM2149_DAC_SCALED[usize::from(self.env_level & 31)];
                 } else {
                     self.env_counter = (ec - jump) as u16;
                 }
             }
 
-            let new_lvl = self.output();
+            let noise_high = (self.noise_lfsr & 1) != 0;
+            let mut new_lvl = 0.0_f32;
+            for ch in 0..3 {
+                if (active_mask & (1u8 << ch)) != 0
+                    && ((mixer & (1u8 << ch)) != 0 || self.tone_out[ch])
+                    && ((mixer & (8u8 << ch)) != 0 || noise_high)
+                {
+                    new_lvl += if use_env[ch] { env_amp } else { fixed_amp[ch] };
+                }
+            }
             if new_lvl != cur {
-                blip.add_delta_at_cycle(cyc_off + pre + (tick - 1) * 16, new_lvl - cur);
+                let pos_q32 = base_q32.wrapping_add(u64::from(tick - 1).wrapping_mul(step16_q32));
+                blip.add_delta_q32_nonzero(pos_q32, new_lvl - cur);
                 cur = new_lvl;
             }
         }

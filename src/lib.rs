@@ -255,15 +255,55 @@ impl Rp2a03 {
         self.filter.prepare(rate_hz);
     }
 
+    /// Anchors BLIP per-group baseline levels to the current resting DAC state
+    /// without injecting a startup DC step (used after NSF `INIT` and reset).
+    pub(crate) fn sync_resampler_baseline(&mut self) {
+        self.resampler.reset();
+        self.filter.reset();
+        self.resampler.last_apu = self.apu.current_group_levels();
+        let bits = self.expansions.flags.bits();
+        self.resampler.last_exp = [
+            if (bits & ExpansionFlags::VRC6.bits()) != 0 {
+                self.expansions.vrc6.output()
+            } else {
+                0.0
+            },
+            if (bits & ExpansionFlags::VRC7.bits()) != 0 {
+                self.expansions.vrc7.output()
+            } else {
+                0.0
+            },
+            if (bits & ExpansionFlags::FDS.bits()) != 0 {
+                self.expansions.fds.output()
+            } else {
+                0.0
+            },
+            if (bits & ExpansionFlags::MMC5.bits()) != 0 {
+                self.expansions.mmc5.output()
+            } else {
+                0.0
+            },
+            if (bits & ExpansionFlags::N163.bits()) != 0 {
+                self.expansions.n163.output()
+            } else {
+                0.0
+            },
+            if (bits & ExpansionFlags::SUNSOFT_5B.bits()) != 0 {
+                self.expansions.sunsoft5b.output()
+            } else {
+                0.0
+            },
+        ];
+    }
+
     #[inline(always)]
     pub(crate) fn cycles_until_host_sample(&self, rate_hz: u32) -> u32 {
         self.resampler.cycles_until_sample(self.clock_hz, rate_hz)
     }
 
-    /// Renders `cycles` CPU cycles starting at `cyc_off` directly into a
-    /// stack-allocated [`BlipBlock`] using decoupled per-group loops.
+    /// Renders ONLY the core 2A03 APU for `cycles` CPU cycles into `blip`.
     #[inline]
-    pub(crate) fn render_span_into_blip<F: FnMut(u16) -> u8>(
+    pub(crate) fn render_apu_only_into_blip<F: FnMut(u16) -> u8>(
         &mut self,
         cycles: u32,
         cyc_off: u32,
@@ -277,10 +317,34 @@ impl Rp2a03 {
             blip,
             read_mem,
         );
+    }
+
+    /// Renders ONLY the enabled expansion chips for `cycles` CPU cycles into `blip`.
+    #[inline]
+    pub(crate) fn render_exp_only_into_blip(
+        &mut self,
+        cycles: u32,
+        cyc_off: u32,
+        blip: &mut BlipBlock,
+    ) {
         if !self.expansions.flags.is_empty() {
             self.expansions
                 .render_blip(cycles, cyc_off, &mut self.resampler.last_exp, blip);
         }
+    }
+
+    /// Renders `cycles` CPU cycles starting at `cyc_off` directly into a
+    /// stack-allocated [`BlipBlock`] using decoupled per-group loops.
+    #[inline]
+    pub(crate) fn render_span_into_blip<F: FnMut(u16) -> u8>(
+        &mut self,
+        cycles: u32,
+        cyc_off: u32,
+        blip: &mut BlipBlock,
+        read_mem: &mut F,
+    ) {
+        self.render_apu_only_into_blip(cycles, cyc_off, blip, read_mem);
+        self.render_exp_only_into_blip(cycles, cyc_off, blip);
     }
 
     /// Scalar event-driven inner engine used for `Average` and `Nearest` modes.
@@ -367,6 +431,7 @@ impl Rp2a03 {
                 );
                 pos += n;
             }
+            self.apu.recompute_mix();
             return;
         }
 
@@ -419,6 +484,7 @@ impl Rp2a03 {
                 );
                 pos += n;
             }
+            self.apu.recompute_mix();
             return;
         }
 
@@ -460,6 +526,7 @@ impl Rp2a03 {
                 );
                 pos += n;
             }
+            self.apu.recompute_mix();
             return;
         }
 

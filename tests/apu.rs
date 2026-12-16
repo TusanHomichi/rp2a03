@@ -242,3 +242,30 @@ fn blep_average_nearest_and_nes_analog_all_render_clean_audio() {
         }
     }
 }
+
+#[test]
+fn noise_lfsr_gf2_jump_tables_match_single_cycle_both_modes() {
+    let mut no_dma = |_: u16| 0u8;
+    for mode_bit in [0x00u8, 0x80u8] {
+        let mut fast = Apu::new(Region::Ntsc);
+        let mut slow = Apu::new(Region::Ntsc);
+        for apu in [&mut fast, &mut slow] {
+            apu.write_register(0x4015, 0x08, &mut no_dma);
+            apu.write_register(0x400C, 0x3F, &mut no_dma); // constant vol 15, halt length
+            apu.write_register(0x400E, mode_bit, &mut no_dma); // fastest period (4 cycles)
+            apu.write_register(0x400F, 0x08, &mut no_dma);
+        }
+        // Step across varied spans covering <16, 16..256, >256, and >32767 LFSR ticks!
+        for &chunk in &[3u32, 4, 61, 1_024, 7_457, 131_200] {
+            fast.step_cycles(chunk, &mut no_dma);
+            for _ in 0..chunk {
+                slow.step_cycle(&mut no_dma);
+            }
+            assert_eq!(
+                fast.snapshot(),
+                slow.snapshot(),
+                "noise LFSR jump mismatch for mode 0x{mode_bit:02X} after {chunk} cycles"
+            );
+        }
+    }
+}

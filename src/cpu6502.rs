@@ -21,6 +21,53 @@ pub const FLAG_N: u8 = 0x80;
 pub trait Bus6502 {
     fn read(&mut self, addr: u16) -> u8;
     fn write(&mut self, addr: u16, val: u8);
+
+    /// Fast instruction/operand byte fetch from `pc` (defaults to [`Self::read`]).
+    #[inline(always)]
+    fn fetch_code(&mut self, pc: u16) -> u8 {
+        self.read(pc)
+    }
+
+    /// Fast 16-bit little-endian operand fetch from `pc` (defaults to two
+    /// [`Self::fetch_code`] calls).
+    #[inline(always)]
+    fn fetch_code_u16(&mut self, pc: u16) -> u16 {
+        let lo = self.fetch_code(pc);
+        let hi = self.fetch_code(pc.wrapping_add(1));
+        u16::from_le_bytes([lo, hi])
+    }
+
+    /// Fast zero-page read from `$0000..=$00FF` (defaults to [`Self::read`]).
+    #[inline(always)]
+    fn read_zp(&mut self, zp: u8) -> u8 {
+        self.read(u16::from(zp))
+    }
+
+    /// Fast zero-page write to `$0000..=$00FF` (defaults to [`Self::write`]).
+    #[inline(always)]
+    fn write_zp(&mut self, zp: u8, val: u8) {
+        self.write(u16::from(zp), val);
+    }
+
+    /// Fast stack read from `$0100..=$01FF` (defaults to [`Self::read`]).
+    #[inline(always)]
+    fn read_stack(&mut self, sp: u8) -> u8 {
+        self.read(0x0100 | u16::from(sp))
+    }
+
+    /// Fast stack write to `$0100..=$01FF` (defaults to [`Self::write`]).
+    #[inline(always)]
+    fn write_stack(&mut self, sp: u8, val: u8) {
+        self.write(0x0100 | u16::from(sp), val);
+    }
+
+    /// Hook called after each instruction in [`Cpu6502::run_for_cycles`] with
+    /// the instruction's base cycle count; returns total elapsed cycles
+    /// (including any DMA stall cycles).
+    #[inline(always)]
+    fn on_cycles(&mut self, cycles: u32) -> u32 {
+        cycles
+    }
 }
 
 /// Clean-room RP2A03 BCD-less MOS 6502 CPU.
@@ -71,19 +118,106 @@ impl Cpu6502 {
         if (self.p & FLAG_I) != 0 || self.jammed {
             return 0;
         }
-        let pc = self.pc;
-        self.push_u16(bus, pc);
-        self.push(bus, (self.p & !FLAG_B) | FLAG_U);
+        let [lo, hi] = self.pc.to_le_bytes();
+        bus.write_stack(self.sp, hi);
+        self.sp = self.sp.wrapping_sub(1);
+        bus.write_stack(self.sp, lo);
+        self.sp = self.sp.wrapping_sub(1);
+        bus.write_stack(self.sp, (self.p & !FLAG_B) | FLAG_U);
+        self.sp = self.sp.wrapping_sub(1);
         self.p |= FLAG_I;
-        let lo = bus.read(0xFFFE);
-        let hi = bus.read(0xFFFF);
-        self.pc = u16::from_le_bytes([lo, hi]);
+        let vlo = bus.read(0xFFFE);
+        let vhi = bus.read(0xFFFF);
+        self.pc = u16::from_le_bytes([vlo, vhi]);
         7
+    }
+
+    /// Runs instructions in a tight register-resident loop until the CPU jams
+    /// (`KIL`) or at least `limit` cycles have elapsed, returning total cycles
+    /// consumed (clamped to `limit`).
+    pub fn run_for_cycles<B: Bus6502>(&mut self, bus: &mut B, limit: u32) -> u32 {
+        let mut ran = 0u32;
+        let mut local = FastCpu::from_cpu(*self);
+        while !local.jammed && ran < limit {
+            let base = local.step_one(bus);
+            ran += bus.on_cycles(base);
+        }
+        *self = local.into_cpu();
+        ran.min(limit)
+    }
+
+    /// Executes one 6502 instruction and returns its exact cycle count.
+    #[inline]
+    pub fn step<B: Bus6502>(&mut self, bus: &mut B) -> u32 {
+        if self.jammed {
+            return 2;
+        }
+        let mut local = FastCpu::from_cpu(*self);
+        let cyc = local.step_one(bus);
+        *self = local.into_cpu();
+        cyc
+    }
+}
+
+/// Internal register-resident CPU representation with lazy `N`/`Z` flag
+/// encoding: `(nz & 0x180) != 0` iff `N`, and `(nz & 0xFF) == 0` iff `Z`.
+#[derive(Clone, Copy)]
+struct FastCpu {
+    a: u8,
+    x: u8,
+    y: u8,
+    sp: u8,
+    pc: u16,
+    p: u8,
+    nz: u16,
+    jammed: bool,
+}
+
+impl FastCpu {
+    #[inline(always)]
+    fn from_cpu(c: Cpu6502) -> Self {
+        let nz = (u16::from(c.p & FLAG_N) << 1) | u16::from((c.p & FLAG_Z) == 0);
+        Self {
+            a: c.a,
+            x: c.x,
+            y: c.y,
+            sp: c.sp,
+            pc: c.pc,
+            p: c.p & !(FLAG_N | FLAG_Z),
+            nz,
+            jammed: c.jammed,
+        }
+    }
+
+    #[inline(always)]
+    fn pack_p(&self) -> u8 {
+        self.p
+            | if (self.nz & 0x180) != 0 { FLAG_N } else { 0 }
+            | if (self.nz & 0xFF) == 0 { FLAG_Z } else { 0 }
+    }
+
+    #[inline(always)]
+    fn unpack_p(&mut self, p: u8) {
+        self.p = p & !(FLAG_N | FLAG_Z);
+        self.nz = (u16::from(p & FLAG_N) << 1) | u16::from((p & FLAG_Z) == 0);
+    }
+
+    #[inline(always)]
+    fn into_cpu(self) -> Cpu6502 {
+        Cpu6502 {
+            a: self.a,
+            x: self.x,
+            y: self.y,
+            sp: self.sp,
+            pc: self.pc,
+            p: self.pack_p(),
+            jammed: self.jammed,
+        }
     }
 
     #[inline(always)]
     fn set_nz(&mut self, val: u8) {
-        self.p = (self.p & !(FLAG_N | FLAG_Z)) | (val & FLAG_N) | if val == 0 { FLAG_Z } else { 0 };
+        self.nz = u16::from(val);
     }
 
     #[inline(always)]
@@ -97,28 +231,28 @@ impl Cpu6502 {
 
     #[inline(always)]
     fn fetch_u8<B: Bus6502>(&mut self, bus: &mut B) -> u8 {
-        let v = bus.read(self.pc);
+        let v = bus.fetch_code(self.pc);
         self.pc = self.pc.wrapping_add(1);
         v
     }
 
     #[inline(always)]
     fn fetch_u16<B: Bus6502>(&mut self, bus: &mut B) -> u16 {
-        let lo = self.fetch_u8(bus);
-        let hi = self.fetch_u8(bus);
-        u16::from_le_bytes([lo, hi])
+        let v = bus.fetch_code_u16(self.pc);
+        self.pc = self.pc.wrapping_add(2);
+        v
     }
 
     #[inline(always)]
     fn push<B: Bus6502>(&mut self, bus: &mut B, val: u8) {
-        bus.write(0x0100 | u16::from(self.sp), val);
+        bus.write_stack(self.sp, val);
         self.sp = self.sp.wrapping_sub(1);
     }
 
     #[inline(always)]
     fn pop<B: Bus6502>(&mut self, bus: &mut B) -> u8 {
         self.sp = self.sp.wrapping_add(1);
-        bus.read(0x0100 | u16::from(self.sp))
+        bus.read_stack(self.sp)
     }
 
     #[inline(always)]
@@ -137,8 +271,8 @@ impl Cpu6502 {
 
     #[inline(always)]
     fn read_zp_u16<B: Bus6502>(&self, bus: &mut B, zp: u8) -> u16 {
-        let lo = bus.read(u16::from(zp));
-        let hi = bus.read(u16::from(zp.wrapping_add(1)));
+        let lo = bus.read_zp(zp);
+        let hi = bus.read_zp(zp.wrapping_add(1));
         u16::from_le_bytes([lo, hi])
     }
 
@@ -205,11 +339,8 @@ impl Cpu6502 {
         (addr, (base & 0xFF00) != (addr & 0xFF00))
     }
 
-    /// Executes one 6502 instruction and returns its exact cycle count.
-    pub fn step<B: Bus6502>(&mut self, bus: &mut B) -> u32 {
-        if self.jammed {
-            return 2;
-        }
+    #[inline(always)]
+    fn step_one<B: Bus6502>(&mut self, bus: &mut B) -> u32 {
         let op = self.fetch_u8(bus);
         match op {
             // === Load / Store ===
@@ -220,14 +351,14 @@ impl Cpu6502 {
                 2
             }
             0xA5 => {
-                let a = u16::from(self.fetch_u8(bus));
-                self.a = bus.read(a);
+                let zp = self.fetch_u8(bus);
+                self.a = bus.read_zp(zp);
                 self.set_nz(self.a);
                 3
             }
             0xB5 => {
-                let a = u16::from(self.fetch_u8(bus).wrapping_add(self.x));
-                self.a = bus.read(a);
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                self.a = bus.read_zp(zp);
                 self.set_nz(self.a);
                 4
             }
@@ -269,14 +400,14 @@ impl Cpu6502 {
                 2
             }
             0xA6 => {
-                let a = u16::from(self.fetch_u8(bus));
-                self.x = bus.read(a);
+                let zp = self.fetch_u8(bus);
+                self.x = bus.read_zp(zp);
                 self.set_nz(self.x);
                 3
             }
             0xB6 => {
-                let a = u16::from(self.fetch_u8(bus).wrapping_add(self.y));
-                self.x = bus.read(a);
+                let zp = self.fetch_u8(bus).wrapping_add(self.y);
+                self.x = bus.read_zp(zp);
                 self.set_nz(self.x);
                 4
             }
@@ -300,14 +431,14 @@ impl Cpu6502 {
                 2
             }
             0xA4 => {
-                let a = u16::from(self.fetch_u8(bus));
-                self.y = bus.read(a);
+                let zp = self.fetch_u8(bus);
+                self.y = bus.read_zp(zp);
                 self.set_nz(self.y);
                 3
             }
             0xB4 => {
-                let a = u16::from(self.fetch_u8(bus).wrapping_add(self.x));
-                self.y = bus.read(a);
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                self.y = bus.read_zp(zp);
                 self.set_nz(self.y);
                 4
             }
@@ -326,13 +457,13 @@ impl Cpu6502 {
 
             // STA
             0x85 => {
-                let a = u16::from(self.fetch_u8(bus));
-                bus.write(a, self.a);
+                let zp = self.fetch_u8(bus);
+                bus.write_zp(zp, self.a);
                 3
             }
             0x95 => {
-                let a = u16::from(self.fetch_u8(bus).wrapping_add(self.x));
-                bus.write(a, self.a);
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                bus.write_zp(zp, self.a);
                 4
             }
             0x8D => {
@@ -363,13 +494,13 @@ impl Cpu6502 {
 
             // STX
             0x86 => {
-                let a = u16::from(self.fetch_u8(bus));
-                bus.write(a, self.x);
+                let zp = self.fetch_u8(bus);
+                bus.write_zp(zp, self.x);
                 3
             }
             0x96 => {
-                let a = u16::from(self.fetch_u8(bus).wrapping_add(self.y));
-                bus.write(a, self.x);
+                let zp = self.fetch_u8(bus).wrapping_add(self.y);
+                bus.write_zp(zp, self.x);
                 4
             }
             0x8E => {
@@ -380,13 +511,13 @@ impl Cpu6502 {
 
             // STY
             0x84 => {
-                let a = u16::from(self.fetch_u8(bus));
-                bus.write(a, self.y);
+                let zp = self.fetch_u8(bus);
+                bus.write_zp(zp, self.y);
                 3
             }
             0x94 => {
-                let a = u16::from(self.fetch_u8(bus).wrapping_add(self.x));
-                bus.write(a, self.y);
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                bus.write_zp(zp, self.y);
                 4
             }
             0x8C => {
@@ -430,7 +561,8 @@ impl Cpu6502 {
                 3
             }
             0x08 => {
-                self.push(bus, self.p | FLAG_B | FLAG_U);
+                let p = self.pack_p() | FLAG_B | FLAG_U;
+                self.push(bus, p);
                 3
             }
             0x68 => {
@@ -439,7 +571,8 @@ impl Cpu6502 {
                 4
             }
             0x28 => {
-                self.p = (self.pop(bus) & !FLAG_B) | FLAG_U;
+                let p = (self.pop(bus) & !FLAG_B) | FLAG_U;
+                self.unpack_p(p);
                 4
             }
 
@@ -462,17 +595,19 @@ impl Cpu6502 {
                 self.set_nz(self.a);
                 cyc
             }
-            0x24 | 0x2C => {
-                let addr = if op == 0x24 {
-                    u16::from(self.fetch_u8(bus))
-                } else {
-                    self.fetch_u16(bus)
-                };
-                let v = bus.read(addr);
-                self.set_flag(FLAG_Z, (self.a & v) == 0);
-                self.set_flag(FLAG_N, (v & 0x80) != 0);
+            0x24 => {
+                let zp = self.fetch_u8(bus);
+                let v = bus.read_zp(zp);
+                self.nz = (u16::from(v & 0x80) << 1) | u16::from(self.a & v);
                 self.set_flag(FLAG_V, (v & 0x40) != 0);
-                if op == 0x24 { 3 } else { 4 }
+                3
+            }
+            0x2C => {
+                let addr = self.fetch_u16(bus);
+                let v = bus.read(addr);
+                self.nz = (u16::from(v & 0x80) << 1) | u16::from(self.a & v);
+                self.set_flag(FLAG_V, (v & 0x40) != 0);
+                4
             }
 
             // === Arithmetic: ADC, SBC, CMP, CPX, CPY ===
@@ -501,8 +636,8 @@ impl Cpu6502 {
                 2
             }
             0xE4 => {
-                let a = u16::from(self.fetch_u8(bus));
-                let v = bus.read(a);
+                let zp = self.fetch_u8(bus);
+                let v = bus.read_zp(zp);
                 self.cmp(self.x, v);
                 3
             }
@@ -518,8 +653,8 @@ impl Cpu6502 {
                 2
             }
             0xC4 => {
-                let a = u16::from(self.fetch_u8(bus));
-                let v = bus.read(a);
+                let zp = self.fetch_u8(bus);
+                let v = bus.read_zp(zp);
                 self.cmp(self.y, v);
                 3
             }
@@ -551,14 +686,42 @@ impl Cpu6502 {
                 self.set_nz(self.y);
                 2
             }
-            0xE6 | 0xF6 | 0xEE | 0xFE => {
+            0xE6 => {
+                let zp = self.fetch_u8(bus);
+                let v = bus.read_zp(zp).wrapping_add(1);
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                5
+            }
+            0xF6 => {
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                let v = bus.read_zp(zp).wrapping_add(1);
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                6
+            }
+            0xEE | 0xFE => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
                 let v = bus.read(addr).wrapping_add(1);
                 bus.write(addr, v);
                 self.set_nz(v);
                 cyc
             }
-            0xC6 | 0xD6 | 0xCE | 0xDE => {
+            0xC6 => {
+                let zp = self.fetch_u8(bus);
+                let v = bus.read_zp(zp).wrapping_sub(1);
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                5
+            }
+            0xD6 => {
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                let v = bus.read_zp(zp).wrapping_sub(1);
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                6
+            }
+            0xCE | 0xDE => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
                 let v = bus.read(addr).wrapping_sub(1);
                 bus.write(addr, v);
@@ -571,7 +734,25 @@ impl Cpu6502 {
                 self.set_nz(self.a);
                 2
             }
-            0x06 | 0x16 | 0x0E | 0x1E => {
+            0x06 => {
+                let zp = self.fetch_u8(bus);
+                let mut v = bus.read_zp(zp);
+                self.set_flag(FLAG_C, (v & 0x80) != 0);
+                v <<= 1;
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                5
+            }
+            0x16 => {
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                let mut v = bus.read_zp(zp);
+                self.set_flag(FLAG_C, (v & 0x80) != 0);
+                v <<= 1;
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                6
+            }
+            0x0E | 0x1E => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
                 let mut v = bus.read(addr);
                 self.set_flag(FLAG_C, (v & 0x80) != 0);
@@ -586,7 +767,25 @@ impl Cpu6502 {
                 self.set_nz(self.a);
                 2
             }
-            0x46 | 0x56 | 0x4E | 0x5E => {
+            0x46 => {
+                let zp = self.fetch_u8(bus);
+                let mut v = bus.read_zp(zp);
+                self.set_flag(FLAG_C, (v & 0x01) != 0);
+                v >>= 1;
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                5
+            }
+            0x56 => {
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                let mut v = bus.read_zp(zp);
+                self.set_flag(FLAG_C, (v & 0x01) != 0);
+                v >>= 1;
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                6
+            }
+            0x4E | 0x5E => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
                 let mut v = bus.read(addr);
                 self.set_flag(FLAG_C, (v & 0x01) != 0);
@@ -602,7 +801,27 @@ impl Cpu6502 {
                 self.set_nz(self.a);
                 2
             }
-            0x26 | 0x36 | 0x2E | 0x3E => {
+            0x26 => {
+                let zp = self.fetch_u8(bus);
+                let mut v = bus.read_zp(zp);
+                let c = self.p & FLAG_C;
+                self.set_flag(FLAG_C, (v & 0x80) != 0);
+                v = (v << 1) | c;
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                5
+            }
+            0x36 => {
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                let mut v = bus.read_zp(zp);
+                let c = self.p & FLAG_C;
+                self.set_flag(FLAG_C, (v & 0x80) != 0);
+                v = (v << 1) | c;
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                6
+            }
+            0x2E | 0x3E => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
                 let mut v = bus.read(addr);
                 let c = self.p & FLAG_C;
@@ -619,7 +838,27 @@ impl Cpu6502 {
                 self.set_nz(self.a);
                 2
             }
-            0x66 | 0x76 | 0x6E | 0x7E => {
+            0x66 => {
+                let zp = self.fetch_u8(bus);
+                let mut v = bus.read_zp(zp);
+                let c = (self.p & FLAG_C) << 7;
+                self.set_flag(FLAG_C, (v & 0x01) != 0);
+                v = (v >> 1) | c;
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                5
+            }
+            0x76 => {
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                let mut v = bus.read_zp(zp);
+                let c = (self.p & FLAG_C) << 7;
+                self.set_flag(FLAG_C, (v & 0x01) != 0);
+                v = (v >> 1) | c;
+                bus.write_zp(zp, v);
+                self.set_nz(v);
+                6
+            }
+            0x6E | 0x7E => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
                 let mut v = bus.read(addr);
                 let c = (self.p & FLAG_C) << 7;
@@ -631,14 +870,14 @@ impl Cpu6502 {
             }
 
             // === Branches ===
-            0x10 => self.branch(bus, (self.p & FLAG_N) == 0),
-            0x30 => self.branch(bus, (self.p & FLAG_N) != 0),
+            0x10 => self.branch(bus, (self.nz & 0x180) == 0),
+            0x30 => self.branch(bus, (self.nz & 0x180) != 0),
             0x50 => self.branch(bus, (self.p & FLAG_V) == 0),
             0x70 => self.branch(bus, (self.p & FLAG_V) != 0),
             0x90 => self.branch(bus, (self.p & FLAG_C) == 0),
             0xB0 => self.branch(bus, (self.p & FLAG_C) != 0),
-            0xD0 => self.branch(bus, (self.p & FLAG_Z) == 0),
-            0xF0 => self.branch(bus, (self.p & FLAG_Z) != 0),
+            0xD0 => self.branch(bus, (self.nz & 0xFF) != 0),
+            0xF0 => self.branch(bus, (self.nz & 0xFF) == 0),
 
             // === Jumps & Subroutines ===
             0x4C => {
@@ -667,7 +906,8 @@ impl Cpu6502 {
                 6
             }
             0x40 => {
-                self.p = (self.pop(bus) & !FLAG_B) | FLAG_U;
+                let p = (self.pop(bus) & !FLAG_B) | FLAG_U;
+                self.unpack_p(p);
                 self.pc = self.pop_u16(bus);
                 6
             }
@@ -675,7 +915,8 @@ impl Cpu6502 {
                 let _ = self.fetch_u8(bus);
                 let pc = self.pc;
                 self.push_u16(bus, pc);
-                self.push(bus, self.p | FLAG_B | FLAG_U);
+                let p = self.pack_p() | FLAG_B | FLAG_U;
+                self.push(bus, p);
                 self.p |= FLAG_I;
                 let lo = bus.read(0xFFFE);
                 let hi = bus.read(0xFFFF);
@@ -713,8 +954,27 @@ impl Cpu6502 {
                 2
             }
 
-            // === Official + Unofficial NOPs ===
-            0xEA | 0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => 2,
+            // Official NOP
+            0xEA => 2,
+
+            // KIL / JAM opcodes (used as clean return sentinels by NSF trampolines)
+            0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xB2 | 0xD2 | 0xF2 => {
+                self.jammed = true;
+                2
+            }
+
+            // Rare unofficial opcodes and multi-byte NOPs kept out-of-line to
+            // keep the main dispatch loop compact inside L1 I-cache / uop cache.
+            _ => self.step_rare(bus, op),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_rare<B: Bus6502>(&mut self, bus: &mut B, op: u8) -> u32 {
+        match op {
+            // === Unofficial NOPs ===
+            0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => 2,
             0x80 | 0x82 | 0x89 | 0xC2 | 0xE2 => {
                 let _ = self.fetch_u8(bus);
                 2
@@ -866,12 +1126,6 @@ impl Cpu6502 {
                 2
             }
 
-            // KIL / JAM opcodes (used as clean return sentinels by NSF trampolines)
-            0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xB2 | 0xD2 | 0xF2 => {
-                self.jammed = true;
-                2
-            }
-
             // Remaining rare unstable opcodes: treat safely as NOPs.
             _ => 2,
         }
@@ -882,12 +1136,12 @@ impl Cpu6502 {
         match op & 0x1F {
             0x09 => (self.fetch_u8(bus), 2),
             0x05 => {
-                let a = u16::from(self.fetch_u8(bus));
-                (bus.read(a), 3)
+                let zp = self.fetch_u8(bus);
+                (bus.read_zp(zp), 3)
             }
             0x15 => {
-                let a = u16::from(self.fetch_u8(bus).wrapping_add(self.x));
-                (bus.read(a), 4)
+                let zp = self.fetch_u8(bus).wrapping_add(self.x);
+                (bus.read_zp(zp), 4)
             }
             0x0D => {
                 let a = self.fetch_u16(bus);

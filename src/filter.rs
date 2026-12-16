@@ -391,14 +391,42 @@ impl FilterState {
                     out.fill([0, 0]);
                     return;
                 }
-                let mut y1 = self.hpf1.prev_out * 32_767.0;
+                // 4-step parallel prefix recurrence breaks the 7-cycle f32
+                // mulss+addss loop-carried dependency by 4x (exact same math!),
+                // keeping Pass 1 purely in XMM registers without i16 spills.
                 let r1 = self.hpf1.r;
-                for (&d, dst) in deltas.iter().zip(out.iter_mut()) {
-                    y1 = d * 32_767.0 + r1 * y1;
-                    let s = y1 as i16;
+                let r2 = r1 * r1;
+                let r3 = r2 * r1;
+                let r4 = r2 * r2;
+                let mut y = self.hpf1.prev_out * 32_767.0;
+                let mut tmp = [0.0_f32; crate::resample_blep::BLIP_BLOCK];
+                let n = deltas.len();
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let d0 = deltas[i] * 32_767.0;
+                    let d1 = deltas[i + 1] * 32_767.0;
+                    let d2 = deltas[i + 2] * 32_767.0;
+                    let d3 = deltas[i + 3] * 32_767.0;
+                    let t1 = r1 * d0 + d1;
+                    let t2 = r1 * t1 + d2;
+                    let t3 = r1 * t2 + d3;
+                    tmp[i] = r1 * y + d0;
+                    tmp[i + 1] = r2 * y + t1;
+                    tmp[i + 2] = r3 * y + t2;
+                    y = r4 * y + t3;
+                    tmp[i + 3] = y;
+                    i += 4;
+                }
+                while i < n {
+                    y = deltas[i] * 32_767.0 + r1 * y;
+                    tmp[i] = y;
+                    i += 1;
+                }
+                for (dst, &v) in out.iter_mut().zip(tmp[..n].iter()) {
+                    let s = v as i16;
                     *dst = [s, s];
                 }
-                self.hpf1.prev_out = flush_denormal(y1 * (1.0 / 32_767.0));
+                self.hpf1.prev_out = flush_denormal(y * (1.0 / 32_767.0));
             }
             OutputFilter::NesAnalog => {
                 if !has_deltas && self.pf_s[0] == 0.0 && self.pf_s[1] == 0.0 && self.pf_s[2] == 0.0
@@ -410,14 +438,70 @@ impl FilterState {
                 let mut s1 = self.pf_s[1] * 32_767.0;
                 let mut s2 = self.pf_s[2] * 32_767.0;
                 let [p0, p1, p2] = self.pf_p;
+                let p0_2 = p0 * p0;
+                let p0_3 = p0_2 * p0;
+                let p0_4 = p0_2 * p0_2;
+                let p1_2 = p1 * p1;
+                let p1_3 = p1_2 * p1;
+                let p1_4 = p1_2 * p1_2;
+                let p2_2 = p2 * p2;
+                let p2_3 = p2_2 * p2;
+                let p2_4 = p2_2 * p2_2;
                 let c0 = self.pf_c[0] * 32_767.0;
                 let c1 = self.pf_c[1] * 32_767.0;
                 let c2 = self.pf_c[2] * 32_767.0;
-                for (&d, dst) in deltas.iter().zip(out.iter_mut()) {
+                let mut tmp = [0.0_f32; crate::resample_blep::BLIP_BLOCK];
+                let n = deltas.len();
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let d0 = deltas[i];
+                    let d1 = deltas[i + 1];
+                    let d2 = deltas[i + 2];
+                    let d3 = deltas[i + 3];
+
+                    let a0 = c0 * d0;
+                    let a1 = p0 * a0 + c0 * d1;
+                    let a2 = p0 * a1 + c0 * d2;
+                    let a3 = p0 * a2 + c0 * d3;
+                    let y0_0 = p0 * s0 + a0;
+                    let y0_1 = p0_2 * s0 + a1;
+                    let y0_2 = p0_3 * s0 + a2;
+                    s0 = p0_4 * s0 + a3;
+
+                    let b0 = c1 * d0;
+                    let b1 = p1 * b0 + c1 * d1;
+                    let b2 = p1 * b1 + c1 * d2;
+                    let b3 = p1 * b2 + c1 * d3;
+                    let y1_0 = p1 * s1 + b0;
+                    let y1_1 = p1_2 * s1 + b1;
+                    let y1_2 = p1_3 * s1 + b2;
+                    s1 = p1_4 * s1 + b3;
+
+                    let e0 = c2 * d0 + 1e-14_f32;
+                    let e1 = p2 * e0 + c2 * d1 + 1e-14_f32;
+                    let e2 = p2 * e1 + c2 * d2 + 1e-14_f32;
+                    let e3 = p2 * e2 + c2 * d3 + 1e-14_f32;
+                    let y2_0 = p2 * s2 + e0;
+                    let y2_1 = p2_2 * s2 + e1;
+                    let y2_2 = p2_3 * s2 + e2;
+                    s2 = p2_4 * s2 + e3;
+
+                    tmp[i] = (y0_0 + y1_0) + y2_0;
+                    tmp[i + 1] = (y0_1 + y1_1) + y2_1;
+                    tmp[i + 2] = (y0_2 + y1_2) + y2_2;
+                    tmp[i + 3] = (s0 + s1) + s2;
+                    i += 4;
+                }
+                while i < n {
+                    let d = deltas[i];
                     s0 = p0 * s0 + c0 * d;
                     s1 = p1 * s1 + c1 * d;
                     s2 = p2 * s2 + c2 * d + 1e-14_f32;
-                    let s = ((s0 + s1) + s2) as i16;
+                    tmp[i] = (s0 + s1) + s2;
+                    i += 1;
+                }
+                for (dst, &y) in out.iter_mut().zip(tmp[..n].iter()) {
+                    let s = y as i16;
                     *dst = [s, s];
                 }
                 const INV: f32 = 1.0 / 32_767.0;

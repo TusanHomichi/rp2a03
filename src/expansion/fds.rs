@@ -317,6 +317,65 @@ impl FdsAudio {
         (raw as f32) * (0.45 / (63.0 * 32.0)) * scale
     }
 
+    #[inline(always)]
+    fn render_wave_span(
+        &mut self,
+        span_cycles: u32,
+        cyc_off: u32,
+        eff_freq: u32,
+        step_scale: f32,
+        cur: &mut f32,
+        blip: &mut BlipBlock,
+    ) {
+        if eff_freq == 0 || span_cycles == 0 {
+            return;
+        }
+        let mut accum = self.wave_accum;
+        let first = (0x1_0000 - (accum & 0xFFFF)).div_ceil(eff_freq).max(1);
+        if first > span_cycles {
+            self.wave_accum = accum.wrapping_add(eff_freq.wrapping_mul(span_cycles));
+            return;
+        }
+        let step_lo = (0x1_0000 / eff_freq).max(1);
+        let step_hi = step_lo + 1;
+        let lo_delta = eff_freq.wrapping_mul(step_lo);
+        let hi_delta = eff_freq.wrapping_mul(step_hi);
+        let thresh = 0x1_0000u32.saturating_sub(lo_delta);
+        let q32_lo = u64::from(step_lo).wrapping_mul(blip.step_q32);
+        let q32_hi = u64::from(step_hi).wrapping_mul(blip.step_q32);
+
+        let mut t = first;
+        accum = accum.wrapping_add(eff_freq.wrapping_mul(first));
+        let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
+        let mut latch = self.wave_out_latch;
+        let mut lvl = *cur;
+        loop {
+            let sample = self.wave_ram[((accum >> 16) & 63) as usize];
+            if sample != latch {
+                latch = sample;
+                let new_lvl = f32::from(sample) * step_scale;
+                blip.add_delta_q32_nonzero(pos_q32, new_lvl - lvl);
+                lvl = new_lvl;
+            }
+            let rem = accum & 0xFFFF;
+            let (dt, da, dq) = if rem >= thresh {
+                (step_lo, lo_delta, q32_lo)
+            } else {
+                (step_hi, hi_delta, q32_hi)
+            };
+            if t + dt > span_cycles {
+                accum = accum.wrapping_add(eff_freq.wrapping_mul(span_cycles - t));
+                break;
+            }
+            t += dt;
+            accum = accum.wrapping_add(da);
+            pos_q32 = pos_q32.wrapping_add(dq);
+        }
+        self.wave_accum = accum;
+        self.wave_out_latch = latch;
+        *cur = lvl;
+    }
+
     #[inline]
     pub(crate) fn render_blip(
         &mut self,
@@ -348,93 +407,114 @@ impl FdsAudio {
         let mod_env_on = env_active && !self.mod_env_disabled;
         let mod_on = !self.mod_halted && self.mod_freq != 0;
 
+        let master_scale =
+            (0.45 / (63.0 * 32.0)) * MASTER_VOL_SCALE[usize::from(self.master_volume & 3)];
+
         // Fast division-free path: static envelopes & no active modulation -> constant eff_freq!
         if !vol_env_on && !mod_env_on && !mod_on {
             let eff_freq = (i32::from(self.wave_freq) + self.mod_pitch_delta()).max(0) as u32;
-            if eff_freq == 0 {
-                return;
-            }
-            let gain = f32::from(self.vol_gain.min(32));
-            let step_scale = gain
-                * (0.45 / (63.0 * 32.0))
-                * MASTER_VOL_SCALE[usize::from(self.master_volume & 3)];
-            let mut accum = self.wave_accum;
-            // Exact first transition (1 division per block), then division-free Bresenham!
-            let first = (0x1_0000 - (accum & 0xFFFF)).div_ceil(eff_freq).max(1);
-            if first > cycles {
-                self.wave_accum = accum.wrapping_add(eff_freq.wrapping_mul(cycles));
-                return;
-            }
-            let step_lo = (0x1_0000 / eff_freq).max(1);
-            let step_hi = step_lo + 1;
-            let lo_delta = eff_freq.wrapping_mul(step_lo);
-            let hi_delta = eff_freq.wrapping_mul(step_hi);
-            let thresh = 0x1_0000u32.saturating_sub(lo_delta);
-            let q32_lo = u64::from(step_lo).wrapping_mul(blip.step_q32);
-            let q32_hi = u64::from(step_hi).wrapping_mul(blip.step_q32);
-
-            let mut t = first;
-            accum = accum.wrapping_add(eff_freq.wrapping_mul(first));
-            let mut pos_q32 = blip.cycle_to_q32(cyc_off + t);
-            let mut latch = self.wave_out_latch;
-            loop {
-                let sample = self.wave_ram[((accum >> 16) & 63) as usize];
-                if sample != latch {
-                    latch = sample;
-                    let new_lvl = f32::from(sample) * step_scale;
-                    blip.add_delta_q32(pos_q32, new_lvl - cur);
-                    cur = new_lvl;
-                }
-                let rem = accum & 0xFFFF;
-                let (dt, da, dq) = if rem >= thresh {
-                    (step_lo, lo_delta, q32_lo)
-                } else {
-                    (step_hi, hi_delta, q32_hi)
-                };
-                if t + dt > cycles {
-                    accum = accum.wrapping_add(eff_freq.wrapping_mul(cycles - t));
-                    break;
-                }
-                t += dt;
-                accum = accum.wrapping_add(da);
-                pos_q32 = pos_q32.wrapping_add(dq);
-            }
-            self.wave_accum = accum;
-            self.wave_out_latch = latch;
+            let step_scale = f32::from(self.vol_gain.min(32)) * master_scale;
+            self.render_wave_span(cycles, cyc_off, eff_freq, step_scale, &mut cur, blip);
             *last_lvl = cur;
             return;
         }
 
-        // General event-jumping path when envelopes or FM modulation are running.
+        // General path: jump directly between slow events (modulation table ticks
+        // and volume/mod envelope ticks) while running the division-free Bresenham
+        // wavetable renderer across each constant-frequency, constant-gain span!
+        let vol_period = if vol_env_on {
+            self.env_period(self.vol_env_speed)
+        } else {
+            0
+        };
+        let mod_env_period = if mod_env_on {
+            self.env_period(self.mod_env_speed)
+        } else {
+            0
+        };
+        let mod_freq_u32 = u32::from(self.mod_freq);
+
         while cycles > 0 {
-            let eff_freq = (i32::from(self.wave_freq) + self.mod_pitch_delta()).max(0) as u32;
-            let mut step = cycles;
-            if eff_freq > 0 {
-                let to_wave = (0x1_0000 - (self.wave_accum & 0xFFFF))
-                    .div_ceil(eff_freq)
+            let mut span = cycles;
+            let to_mod = if mod_on {
+                let tm = (0x1_0000 - (self.mod_accum & 0xFFFF))
+                    .div_ceil(mod_freq_u32)
                     .max(1);
-                step = step.min(to_wave);
-            }
-            if mod_on {
-                let to_mod = (0x1_0000 - (self.mod_accum & 0xFFFF))
-                    .div_ceil(u32::from(self.mod_freq))
-                    .max(1);
-                step = step.min(to_mod);
-            }
+                span = span.min(tm);
+                tm
+            } else {
+                u32::MAX
+            };
             if vol_env_on {
-                step = step.min(self.vol_env_timer.max(1));
+                span = span.min(self.vol_env_timer.max(1));
             }
             if mod_env_on {
-                step = step.min(self.mod_env_timer.max(1));
+                span = span.min(self.mod_env_timer.max(1));
             }
-            step = step.max(1);
-            self.step_cycles(step);
-            cyc_off += step;
-            cycles -= step;
-            let new_lvl = self.output();
-            if new_lvl != cur {
-                blip.add_delta_at_cycle(cyc_off, new_lvl - cur);
-                cur = new_lvl;
+            span = span.max(1);
+
+            let eff_freq = (i32::from(self.wave_freq) + self.mod_pitch_delta()).max(0) as u32;
+            let step_scale = f32::from(self.vol_gain.min(32)) * master_scale;
+            self.render_wave_span(span, cyc_off, eff_freq, step_scale, &mut cur, blip);
+
+            cyc_off += span;
+            cycles -= span;
+
+            // Advance slow events that occurred across `span`.
+            if vol_env_on {
+                if span >= self.vol_env_timer {
+                    self.vol_env_timer = vol_period;
+                    let old_gain = self.vol_gain;
+                    if self.vol_env_increase {
+                        if self.vol_gain < 32 {
+                            self.vol_gain += 1;
+                        }
+                    } else if self.vol_gain > 0 {
+                        self.vol_gain -= 1;
+                    }
+                    if self.vol_gain != old_gain {
+                        let new_lvl = f32::from(self.wave_out_latch)
+                            * f32::from(self.vol_gain.min(32))
+                            * master_scale;
+                        if new_lvl != cur {
+                            blip.add_delta_at_cycle(cyc_off, new_lvl - cur);
+                            cur = new_lvl;
+                        }
+                    }
+                } else {
+                    self.vol_env_timer -= span;
+                }
+            }
+            if mod_env_on {
+                if span >= self.mod_env_timer {
+                    self.mod_env_timer = mod_env_period;
+                    if self.mod_env_increase {
+                        if self.mod_gain < 32 {
+                            self.mod_gain += 1;
+                        }
+                    } else if self.mod_gain > 0 {
+                        self.mod_gain -= 1;
+                    }
+                } else {
+                    self.mod_env_timer -= span;
+                }
+            }
+            if mod_on {
+                let prev = self.mod_accum >> 16;
+                self.mod_accum = self.mod_accum.wrapping_add(mod_freq_u32.wrapping_mul(span));
+                if span == to_mod {
+                    let ticks = (self.mod_accum >> 16).wrapping_sub(prev);
+                    for _ in 0..ticks.min(32) {
+                        let entry = self.mod_table[usize::from(self.mod_pos & 31)];
+                        self.mod_pos = (self.mod_pos + 1) & 31;
+                        if entry == 4 {
+                            self.mod_counter = 0;
+                        } else {
+                            let next = self.mod_counter.wrapping_add(MOD_DELTA[usize::from(entry)]);
+                            self.mod_counter = (next << 1) >> 1;
+                        }
+                    }
+                }
             }
         }
         *last_lvl = cur;

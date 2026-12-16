@@ -82,12 +82,14 @@ assert!(frames.iter().any(|[l, r]| l.abs() > 0.05 && l == r));
   Nintendo **MMC5** (2 pulses + 8-bit PCM), Namco **163** (1–8 multiplexed
   wavetable channels in 128-byte RAM), and Sunsoft **5B** (YM2149 3-channel PSG
   with 16 envelope shapes and 1.5 dB/step log DAC).
-- **Band-Limited Performance:** Block-batched 128-phase × 12-tap
+- **Band-Limited Performance:** Block-batched 128-phase × 8-tap
   Blackman-windowed sinc BLIP resampler (`ResampleMode::BandLimited`) with
-  decoupled per-channel loops, lazy-synced 6502 `PLAY` execution, parallel
-  partial-fraction `NesAnalog` filtering, and exact `i64` zero-drift timing
-  (`size_of::<Rp2a03>() == 1072` bytes, `STATE_SIZE == 320` bytes; >3,500×
-  realtime standalone and ~1,400×–6,900× realtime NSF playback @ 48 kHz).
+  decoupled per-channel loops, O(1) GF(2) Noise LFSR jumps, zero-copy
+  bankswitched PRG views, lazy-synced register-resident 6502 `PLAY` execution,
+  4-step parallel-prefix `DcBlock` / `NesAnalog` filtering, and pure-integer
+  channel-outer VRC7 FM synthesis (`STATE_SIZE == 320` bytes; ~1.24× geomean
+  faster than C++ `-O3` `libgme` across commercial Famicom expansion `.nsf`
+  soundtracks @ 48 kHz).
 
 ## Contribute
 

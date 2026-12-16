@@ -274,13 +274,48 @@ impl<'a> NsfFile<'a> {
     }
 }
 
+static ZERO_BANK: [u8; 4096] = [0u8; 4096];
+
+#[inline]
+fn copy_bank_bytes(rom: &[u8], load_addr: u16, dst: &mut [u8; 4096], bank: u8) {
+    let padding = usize::from(load_addr & 0x0FFF);
+    let bank_start = usize::from(bank) * 4096;
+    if bank_start >= padding {
+        let rom_start = bank_start - padding;
+        if rom_start < rom.len() {
+            let avail = (rom.len() - rom_start).min(4096);
+            dst[..avail].copy_from_slice(&rom[rom_start..rom_start + avail]);
+            if avail < 4096 {
+                dst[avail..4096].fill(0);
+            }
+        } else {
+            dst.fill(0);
+        }
+    } else {
+        let lead_zeros = (padding - bank_start).min(4096);
+        dst[..lead_zeros].fill(0);
+        let rem = 4096 - lead_zeros;
+        let avail = rom.len().min(rem);
+        dst[lead_zeros..lead_zeros + avail].copy_from_slice(&rom[..avail]);
+        if lead_zeros + avail < 4096 {
+            dst[lead_zeros + avail..4096].fill(0);
+        }
+    }
+}
+
 /// Memory map + APU bus owned by [`NsfPlayer`].
+///
+/// Maps `$6000..=$7FFF` into `wram` (both regular WRAM and FDS `$6000..=$7FFF`)
+/// and `$8000..=$FFFF` via zero-copy 4 KiB ROM bank pointers (`prg_banks`) for
+/// O(1) bankswitches with fallback to `prg_mem` for partial edge banks and
+/// writable FDS `$8000..=$DFFF`.
 struct NsfBus<'a> {
     ram: [u8; 2048],
-    wram: [u8; 8192],
-    fds_ram: [u8; 32_768], // $6000..=$DFFF writable RAM when FDS is active
-    banks: [u8; 8],        // 4 KiB banks for $8000..=$FFFF
-    fds_banks: [u8; 2],    // 4 KiB banks for $6000..=$7FFF (FDS)
+    wram: [u8; 8192], // $6000..=$7FFF (regular WRAM or FDS RAM)
+    prg_banks: [Option<&'a [u8; 4096]>; 8], // zero-copy 4 KiB PRG views ($8000..=$FFFF)
+    prg_mem: [[u8; 4096]; 8], // fallback for edge banks & FDS writable $8000..=$DFFF
+    banks: [u8; 8],   // 4 KiB banks for $8000..=$FFFF
+    fds_banks: [u8; 2], // 4 KiB banks for $6000..=$7FFF (FDS)
     bankswitched: bool,
     fds_enabled: bool,
     load_addr: u16,
@@ -291,119 +326,293 @@ struct NsfBus<'a> {
 }
 
 impl<'a> NsfBus<'a> {
-    #[inline]
-    fn read_prg_byte(&self, addr: u16) -> u8 {
-        if self.fds_enabled && (0x6000..=0xDFFF).contains(&addr) {
-            return self.fds_ram[usize::from(addr - 0x6000)];
-        }
-        if self.bankswitched {
-            if addr >= 0x8000 {
-                let bank = usize::from(self.banks[usize::from((addr - 0x8000) >> 12)]);
-                let padding = usize::from(self.load_addr & 0x0FFF);
-                let rom_off = bank * 4096 + usize::from(addr & 0x0FFF);
-                if rom_off < padding {
-                    0
-                } else {
-                    self.rom.get(rom_off - padding).copied().unwrap_or(0)
-                }
-            } else {
-                0
-            }
-        } else if addr >= self.load_addr {
-            let off = usize::from(addr - self.load_addr);
-            self.rom.get(off).copied().unwrap_or(0)
+    #[cold]
+    #[inline(never)]
+    fn read_prg_fallback(&self, slot: usize, off: usize) -> u8 {
+        self.prg_mem[slot][off]
+    }
+
+    #[inline(always)]
+    fn read_prg(&self, addr: u16) -> u8 {
+        let slot = usize::from((addr >> 12) & 7);
+        let off = usize::from(addr & 0x0FFF);
+        if let Some(bank) = self.prg_banks[slot] {
+            bank[off]
         } else {
-            0
+            self.read_prg_fallback(slot, off)
         }
     }
 
-    fn load_fds_bank(&mut self, slot: usize, bank: u8) {
-        let padding = usize::from(self.load_addr & 0x0FFF);
-        let dst_base = slot * 4096;
-        for i in 0..4096usize {
-            let rom_off = usize::from(bank) * 4096 + i;
-            let b = if rom_off < padding {
-                0
-            } else {
-                self.rom.get(rom_off - padding).copied().unwrap_or(0)
-            };
-            self.fds_ram[dst_base + i] = b;
+    #[cold]
+    #[inline(never)]
+    fn read_prg_u16_slow(&self, addr: u16) -> u16 {
+        let lo = self.read_prg(addr);
+        let hi = self.read_prg(addr.wrapping_add(1));
+        u16::from_le_bytes([lo, hi])
+    }
+
+    #[inline(always)]
+    fn read_prg_u16(&self, addr: u16) -> u16 {
+        let slot = usize::from((addr >> 12) & 7);
+        let off = usize::from(addr & 0x0FFF);
+        if off < 4095
+            && let Some(bank) = self.prg_banks[slot]
+        {
+            return u16::from_le_bytes([bank[off], bank[off + 1]]);
         }
+        self.read_prg_u16_slow(addr)
+    }
+
+    #[inline]
+    fn map_prg_bank(&mut self, slot: usize, bank: u8) {
+        let padding = usize::from(self.load_addr & 0x0FFF);
+        let bank_start = usize::from(bank) * 4096;
+        if bank_start >= padding {
+            let rom_start = bank_start - padding;
+            if let Some(slice) = self.rom.get(rom_start..rom_start + 4096) {
+                if let Ok(arr) = <&[u8; 4096]>::try_from(slice) {
+                    self.prg_banks[slot] = Some(arr);
+                    return;
+                }
+            } else if rom_start >= self.rom.len() {
+                self.prg_banks[slot] = Some(&ZERO_BANK);
+                return;
+            }
+        }
+        copy_bank_bytes(self.rom, self.load_addr, &mut self.prg_mem[slot], bank);
+        self.prg_banks[slot] = None;
+    }
+
+    #[inline]
+    fn load_wram_bank(&mut self, slot: usize, bank: u8) {
+        let dst: &mut [u8; 4096] = (&mut self.wram[slot * 4096..(slot + 1) * 4096])
+            .try_into()
+            .expect("4 KiB WRAM bank");
+        copy_bank_bytes(self.rom, self.load_addr, dst, bank);
+    }
+
+    #[inline]
+    fn render_apu_only_into_blip(&mut self, cycles: u32, cyc_off: u32, block: &mut BlipBlock) {
+        let prg_banks = self.prg_banks;
+        let prg_mem = &self.prg_mem;
+        let mut dma_read = |dma_addr: u16| -> u8 {
+            let slot = usize::from((dma_addr >> 12) & 7);
+            let off = usize::from(dma_addr & 0x0FFF);
+            if let Some(bank) = prg_banks[slot] {
+                bank[off]
+            } else {
+                prg_mem[slot][off]
+            }
+        };
+        self.apu
+            .render_apu_only_into_blip(cycles, cyc_off, block, &mut dma_read);
+    }
+
+    #[inline]
+    fn render_exp_only_into_blip(&mut self, cycles: u32, cyc_off: u32, block: &mut BlipBlock) {
+        self.apu.render_exp_only_into_blip(cycles, cyc_off, block);
     }
 
     #[inline]
     fn render_span_into_blip(&mut self, cycles: u32, cyc_off: u32, block: &mut BlipBlock) {
-        let fds_enabled = self.fds_enabled;
-        let bankswitched = self.bankswitched;
-        let load_addr = self.load_addr;
-        let banks = self.banks;
-        let rom = self.rom;
-        let fds_ram = &self.fds_ram;
-        let mut dma_read = |dma_addr: u16| -> u8 {
-            if fds_enabled && (0x6000..=0xDFFF).contains(&dma_addr) {
-                fds_ram[usize::from(dma_addr - 0x6000)]
-            } else if bankswitched && dma_addr >= 0x8000 {
-                let bank = usize::from(banks[usize::from((dma_addr - 0x8000) >> 12)]);
-                let padding = usize::from(load_addr & 0x0FFF);
-                let rom_off = bank * 4096 + usize::from(dma_addr & 0x0FFF);
-                if rom_off < padding {
-                    0
-                } else {
-                    rom.get(rom_off - padding).copied().unwrap_or(0)
-                }
-            } else if dma_addr >= load_addr {
-                rom.get(usize::from(dma_addr - load_addr))
-                    .copied()
-                    .unwrap_or(0)
-            } else {
-                0
-            }
-        };
-        self.apu
-            .render_span_into_blip(cycles, cyc_off, block, &mut dma_read);
+        self.render_apu_only_into_blip(cycles, cyc_off, block);
+        self.render_exp_only_into_blip(cycles, cyc_off, block);
     }
 }
 
-/// Lazy-syncing 6502 bus wrapper used during `PLAY` execution: accumulates CPU
-/// cycles and flushes the APU + expansion chips to the exact CPU cycle right
-/// before any APU/expansion register access or bankswitch.
+/// Per-chip lazy-syncing 6502 bus wrapper used during `PLAY` execution:
+/// maintains independent sync cursors for the core 2A03 APU and enabled
+/// expansion chips, skipping flushes completely on register-address latches
+/// (`$9010`, `$C000..=$DFFF`, `$F800..=$FFFF`) and flushing only the touched
+/// subsystem right before a register read/write.
 struct NsfBlockBus<'b, 'a> {
     bus: &'b mut NsfBus<'a>,
     block: &'b mut BlipBlock,
-    cyc_off: u32,
-    pending: u32,
+    apu_cyc: u32,
+    exp_cyc: u32,
+    cpu_cyc: u32,
+    end_cyc: u32,
+    exp_bits: u8,
 }
 
 impl NsfBlockBus<'_, '_> {
-    #[inline(always)]
-    fn flush(&mut self) {
-        if self.pending > 0 {
+    #[cold]
+    #[inline(never)]
+    fn flush_apu(&mut self) {
+        let target = self.cpu_cyc.min(self.end_cyc);
+        let dt = target.saturating_sub(self.apu_cyc);
+        if dt > 0 {
             self.bus
-                .render_span_into_blip(self.pending, self.cyc_off, self.block);
-            self.cyc_off += self.pending;
-            self.pending = 0;
+                .render_apu_only_into_blip(dt, self.apu_cyc, self.block);
+            self.apu_cyc = target;
+            let stall = self.bus.apu.take_dmc_stall_cycles();
+            if stall != 0 {
+                self.cpu_cyc = (self.cpu_cyc + stall).min(self.end_cyc);
+            }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_exp(&mut self) {
+        let target = self.cpu_cyc.min(self.end_cyc);
+        let dt = target.saturating_sub(self.exp_cyc);
+        if dt > 0 {
+            self.bus
+                .render_exp_only_into_blip(dt, self.exp_cyc, self.block);
+            self.exp_cyc = target;
+        }
+    }
+
+    #[inline(always)]
+    fn flush_all(&mut self) {
+        if self.cpu_cyc > self.apu_cyc {
+            self.flush_apu();
+        }
+        if self.cpu_cyc > self.exp_cyc {
+            self.flush_exp();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_io(&mut self, addr: u16) -> u8 {
+        if addr == 0x4015 {
+            self.flush_apu();
+        } else if self.exp_bits != 0 && (0x4000..=0x5FFF).contains(&addr) {
+            self.flush_exp();
+        }
+        self.bus.read(addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_io(&mut self, addr: u16, val: u8) {
+        if (0x4000..=0x4017).contains(&addr) {
+            self.flush_apu();
+            self.bus.write(addr, val);
+            if addr == 0x4015 {
+                let stall = self.bus.apu.take_dmc_stall_cycles();
+                if stall != 0 {
+                    self.cpu_cyc = (self.cpu_cyc + stall).min(self.end_cyc);
+                }
+            }
+            return;
+        }
+        if (0x5FF6..=0x5FFF).contains(&addr) {
+            // Bankswitch can only affect APU if DMC DMA is actively reading PRG!
+            if !self.bus.apu.apu.dmc_dma_idle() {
+                self.flush_apu();
+            }
+            self.bus.write(addr, val);
+            return;
+        }
+        if self.exp_bits != 0 && addr >= 0x4040 {
+            let needs_exp_flush = ((self.exp_bits & ExpansionFlags::FDS.bits()) != 0
+                && (0x4040..=0x408A).contains(&addr))
+                || ((self.exp_bits & ExpansionFlags::N163.bits()) != 0
+                    && (0x4800..=0x4FFF).contains(&addr))
+                || ((self.exp_bits & ExpansionFlags::MMC5.bits()) != 0
+                    && (0x5000..=0x5015).contains(&addr))
+                || ((self.exp_bits & ExpansionFlags::VRC6.bits()) != 0
+                    && (0x9000..=0xB002).contains(&addr))
+                || ((self.exp_bits & ExpansionFlags::VRC7.bits()) != 0
+                    && (addr == 0x9028 || addr == 0x9030))
+                || ((self.exp_bits & ExpansionFlags::SUNSOFT_5B.bits()) != 0 && addr >= 0xE000);
+            if needs_exp_flush {
+                self.flush_exp();
+            }
+        }
+        self.bus.write(addr, val);
+    }
+    #[cold]
+    #[inline(never)]
+    fn fetch_code_low(&mut self, pc: u16) -> u8 {
+        if pc < 0x2000 {
+            self.bus.ram[usize::from(pc & 0x07FF)]
+        } else if pc >= 0x6000 {
+            self.bus.wram[usize::from(pc & 0x1FFF)]
+        } else {
+            self.read_io(pc)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fetch_code_u16_low(&mut self, pc: u16) -> u16 {
+        let lo = self.fetch_code(pc);
+        let hi = self.fetch_code(pc.wrapping_add(1));
+        u16::from_le_bytes([lo, hi])
     }
 }
 
 impl Bus6502 for NsfBlockBus<'_, '_> {
     #[inline(always)]
-    fn read(&mut self, addr: u16) -> u8 {
-        if (0x4000..=0x5FFF).contains(&addr) {
-            self.flush();
+    fn fetch_code(&mut self, pc: u16) -> u8 {
+        if pc >= 0x8000 {
+            self.bus.read_prg(pc)
+        } else {
+            self.fetch_code_low(pc)
         }
-        self.bus.read(addr)
+    }
+
+    #[inline(always)]
+    fn fetch_code_u16(&mut self, pc: u16) -> u16 {
+        if pc >= 0x8000 {
+            self.bus.read_prg_u16(pc)
+        } else {
+            self.fetch_code_u16_low(pc)
+        }
+    }
+
+    #[inline(always)]
+    fn read_zp(&mut self, zp: u8) -> u8 {
+        self.bus.ram[usize::from(zp)]
+    }
+
+    #[inline(always)]
+    fn write_zp(&mut self, zp: u8, val: u8) {
+        self.bus.ram[usize::from(zp)] = val;
+    }
+
+    #[inline(always)]
+    fn read_stack(&mut self, sp: u8) -> u8 {
+        self.bus.ram[0x0100 | usize::from(sp)]
+    }
+
+    #[inline(always)]
+    fn write_stack(&mut self, sp: u8, val: u8) {
+        self.bus.ram[0x0100 | usize::from(sp)] = val;
+    }
+
+    #[inline(always)]
+    fn on_cycles(&mut self, cycles: u32) -> u32 {
+        self.cpu_cyc += cycles;
+        cycles
+    }
+
+    #[inline(always)]
+    fn read(&mut self, addr: u16) -> u8 {
+        if addr >= 0x8000 {
+            self.bus.read_prg(addr)
+        } else if addr < 0x2000 {
+            self.bus.ram[usize::from(addr & 0x07FF)]
+        } else if addr >= 0x6000 {
+            self.bus.wram[usize::from(addr & 0x1FFF)]
+        } else {
+            self.read_io(addr)
+        }
     }
 
     #[inline(always)]
     fn write(&mut self, addr: u16, val: u8) {
-        if (0x4000..=0x4017).contains(&addr)
-            || (0x5FF6..=0x5FFF).contains(&addr)
-            || (!self.bus.apu.expansions.flags.is_empty() && addr >= 0x4000)
-        {
-            self.flush();
+        if addr < 0x2000 {
+            self.bus.ram[usize::from(addr & 0x07FF)] = val;
+        } else if (0x6000..=0x7FFF).contains(&addr) {
+            self.bus.wram[usize::from(addr & 0x1FFF)] = val;
+        } else {
+            self.write_io(addr, val);
         }
-        self.bus.write(addr, val);
     }
 }
 
@@ -421,14 +630,8 @@ impl Bus6502 for NsfBus<'_> {
                     self.open_bus
                 }
             }
-            0x6000..=0x7FFF => {
-                if self.fds_enabled {
-                    self.fds_ram[usize::from(addr - 0x6000)]
-                } else {
-                    self.wram[usize::from(addr - 0x6000)]
-                }
-            }
-            0x8000..=0xFFFF => self.read_prg_byte(addr),
+            0x6000..=0x7FFF => self.wram[usize::from(addr & 0x1FFF)],
+            0x8000..=0xFFFF => self.read_prg(addr),
             _ => self.open_bus,
         };
         self.open_bus = val;
@@ -441,60 +644,50 @@ impl Bus6502 for NsfBus<'_> {
         match addr {
             0x0000..=0x1FFF => self.ram[usize::from(addr & 0x07FF)] = val,
             0x4000..=0x4017 => {
-                // DMC DMA reads must see the bankswitched PRG / FDS RAM map!
-                let fds_enabled = self.fds_enabled;
-                let bankswitched = self.bankswitched;
-                let load_addr = self.load_addr;
-                let banks = self.banks;
-                let rom = self.rom;
-                let fds_ram = &self.fds_ram;
-                let mut dma_read = |dma_addr: u16| -> u8 {
-                    if fds_enabled && (0x6000..=0xDFFF).contains(&dma_addr) {
-                        fds_ram[usize::from(dma_addr - 0x6000)]
-                    } else if bankswitched && dma_addr >= 0x8000 {
-                        let bank = usize::from(banks[usize::from((dma_addr - 0x8000) >> 12)]);
-                        let padding = usize::from(load_addr & 0x0FFF);
-                        let rom_off = bank * 4096 + usize::from(dma_addr & 0x0FFF);
-                        if rom_off < padding {
-                            0
+                if addr == 0x4015 {
+                    let prg_banks = self.prg_banks;
+                    let prg_mem = &self.prg_mem;
+                    let mut dma_read = |dma_addr: u16| -> u8 {
+                        let slot = usize::from((dma_addr >> 12) & 7);
+                        let off = usize::from(dma_addr & 0x0FFF);
+                        if let Some(bank) = prg_banks[slot] {
+                            bank[off]
                         } else {
-                            rom.get(rom_off - padding).copied().unwrap_or(0)
+                            prg_mem[slot][off]
                         }
-                    } else if dma_addr >= load_addr {
-                        rom.get(usize::from(dma_addr - load_addr))
-                            .copied()
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    }
-                };
-                self.apu.write_register_with_dma(addr, val, &mut dma_read);
+                    };
+                    self.apu.write_register_with_dma(addr, val, &mut dma_read);
+                } else {
+                    let mut no_dma = |_: u16| 0u8;
+                    self.apu.write_register_with_dma(addr, val, &mut no_dma);
+                }
             }
             0x5FF6 | 0x5FF7 => {
                 if self.fds_enabled {
                     let slot = usize::from(addr - 0x5FF6);
                     self.fds_banks[slot] = val;
                     if self.bankswitched {
-                        self.load_fds_bank(slot, val);
+                        self.load_wram_bank(slot, val);
                     }
                 }
             }
             0x5FF8..=0x5FFF => {
                 let slot = usize::from(addr - 0x5FF8);
-                self.banks[slot] = val;
-                if self.fds_enabled && slot < 6 && self.bankswitched {
-                    self.load_fds_bank(slot + 2, val);
-                }
-            }
-            0x6000..=0x7FFF => {
-                if self.fds_enabled {
-                    self.fds_ram[usize::from(addr - 0x6000)] = val;
+                if self.bankswitched && (self.fds_enabled || self.banks[slot] != val) {
+                    self.banks[slot] = val;
+                    self.map_prg_bank(slot, val);
                 } else {
-                    self.wram[usize::from(addr - 0x6000)] = val;
+                    self.banks[slot] = val;
                 }
             }
+            0x6000..=0x7FFF => self.wram[usize::from(addr & 0x1FFF)] = val,
             0x8000..=0xDFFF if self.fds_enabled => {
-                self.fds_ram[usize::from(addr - 0x6000)] = val;
+                let slot = usize::from((addr >> 12) & 7);
+                if let Some(bank) = self.prg_banks[slot].take() {
+                    // Copy-on-write: materialize ROM slot into writable FDS RAM on first write.
+                    self.prg_mem[slot].copy_from_slice(bank);
+                }
+                self.prg_mem[slot][usize::from(addr & 0x0FFF)] = val;
                 let _ = self.apu.write_expansion(addr, val);
             }
             _ => {
@@ -538,7 +731,8 @@ impl<'a> NsfPlayer<'a> {
             bus: NsfBus {
                 ram: [0; 2048],
                 wram: [0; 8192],
-                fds_ram: [0; 32_768],
+                prg_banks: [None; 8],
+                prg_mem: [[0; 4096]; 8],
                 banks: file.bank_init,
                 fds_banks: [file.bank_init[6], file.bank_init[7]],
                 bankswitched,
@@ -583,24 +777,67 @@ impl<'a> NsfPlayer<'a> {
         let idx = track.min(self.file.total_songs.saturating_sub(1));
         self.current_track = idx;
 
-        // Clear RAM & WRAM, reset banks, FDS RAM, CPU, and APU per NSF spec.
+        // Clear RAM & WRAM, reset banks, PRG view, CPU, and APU per NSF spec.
         self.bus.ram.fill(0);
         self.bus.wram.fill(0);
-        self.bus.fds_ram.fill(0);
+        self.bus.prg_banks = [None; 8];
         self.bus.banks = self.file.bank_init;
         self.bus.fds_banks = [self.file.bank_init[6], self.file.bank_init[7]];
-        if self.bus.fds_enabled {
-            if self.bus.bankswitched {
-                self.bus.load_fds_bank(0, self.bus.fds_banks[0]);
-                self.bus.load_fds_bank(1, self.bus.fds_banks[1]);
-                for slot in 0..6 {
-                    self.bus.load_fds_bank(slot + 2, self.bus.banks[slot]);
+        if self.bus.bankswitched {
+            for slot in 0..8 {
+                self.bus.map_prg_bank(slot, self.bus.banks[slot]);
+            }
+            if self.bus.fds_enabled {
+                self.bus.load_wram_bank(0, self.bus.fds_banks[0]);
+                self.bus.load_wram_bank(1, self.bus.fds_banks[1]);
+            }
+        } else {
+            for bank in &mut self.bus.prg_mem {
+                bank.fill(0);
+            }
+            if self.file.load_addr < 0x8000 {
+                let start = usize::from(self.file.load_addr.saturating_sub(0x6000));
+                let wram_len = self.file.data.len().min(8192usize.saturating_sub(start));
+                self.bus.wram[start..start + wram_len].copy_from_slice(&self.file.data[..wram_len]);
+                let rest = &self.file.data[wram_len..];
+                let mut copied = 0usize;
+                for dst_bank in &mut self.bus.prg_mem {
+                    if copied >= rest.len() {
+                        break;
+                    }
+                    let n = (rest.len() - copied).min(4096);
+                    dst_bank[..n].copy_from_slice(&rest[copied..copied + n]);
+                    copied += n;
                 }
             } else {
-                let start = usize::from(self.file.load_addr.saturating_sub(0x6000));
-                let copy_len = self.file.data.len().min(32_768usize.saturating_sub(start));
-                self.bus.fds_ram[start..start + copy_len]
-                    .copy_from_slice(&self.file.data[..copy_len]);
+                let start = usize::from(self.file.load_addr - 0x8000);
+                let mut src_off = 0usize;
+                for slot in 0..8 {
+                    let slot_start = slot * 4096;
+                    let slot_end = slot_start + 4096;
+                    if slot_end <= start {
+                        self.bus.prg_banks[slot] = Some(&ZERO_BANK);
+                        continue;
+                    }
+                    let dst_off = start.saturating_sub(slot_start);
+                    if src_off >= self.file.data.len() {
+                        self.bus.prg_banks[slot] = Some(&ZERO_BANK);
+                        continue;
+                    }
+                    let avail = (self.file.data.len() - src_off).min(4096 - dst_off);
+                    if dst_off == 0
+                        && avail == 4096
+                        && let Ok(arr) =
+                            <&[u8; 4096]>::try_from(&self.file.data[src_off..src_off + 4096])
+                    {
+                        self.bus.prg_banks[slot] = Some(arr);
+                        src_off += 4096;
+                        continue;
+                    }
+                    self.bus.prg_mem[slot][dst_off..dst_off + avail]
+                        .copy_from_slice(&self.file.data[src_off..src_off + avail]);
+                    src_off += avail;
+                }
             }
         }
 
@@ -638,6 +875,9 @@ impl<'a> NsfPlayer<'a> {
             let cyc = self.cpu.step(&mut self.bus);
             budget = budget.saturating_sub(cyc);
         }
+        // Baseline resampler levels to the post-INIT resting DAC outputs so the
+        // power-on Triangle step (15) does not produce a startup DC pop.
+        self.bus.apu.sync_resampler_baseline();
         self.cycles_until_play = self.play_period_cycles;
     }
 
@@ -675,31 +915,16 @@ impl<'a> NsfPlayer<'a> {
             self.cycles_until_play = self.cycles_until_play.saturating_sub(step);
             cycles -= step;
 
-            // Step APU + expansions + BLEP with DMC DMA wired to our bankswitched map!
-            let fds_enabled = self.bus.fds_enabled;
-            let bankswitched = self.bus.bankswitched;
-            let load_addr = self.bus.load_addr;
-            let banks = self.bus.banks;
-            let rom = self.bus.rom;
-            let fds_ram = &self.bus.fds_ram;
+            // Step APU + expansions + BLEP with DMC DMA wired to our mapped PRG view!
+            let prg_banks = self.bus.prg_banks;
+            let prg_mem = &self.bus.prg_mem;
             let mut dma_read = |dma_addr: u16| -> u8 {
-                if fds_enabled && (0x6000..=0xDFFF).contains(&dma_addr) {
-                    fds_ram[usize::from(dma_addr - 0x6000)]
-                } else if bankswitched && dma_addr >= 0x8000 {
-                    let bank = usize::from(banks[usize::from((dma_addr - 0x8000) >> 12)]);
-                    let padding = usize::from(load_addr & 0x0FFF);
-                    let rom_off = bank * 4096 + usize::from(dma_addr & 0x0FFF);
-                    if rom_off < padding {
-                        0
-                    } else {
-                        rom.get(rom_off - padding).copied().unwrap_or(0)
-                    }
-                } else if dma_addr >= load_addr {
-                    rom.get(usize::from(dma_addr - load_addr))
-                        .copied()
-                        .unwrap_or(0)
+                let slot = usize::from((dma_addr >> 12) & 7);
+                let off = usize::from(dma_addr & 0x0FFF);
+                if let Some(bank) = prg_banks[slot] {
+                    bank[off]
                 } else {
-                    0
+                    prg_mem[slot][off]
                 }
             };
             self.bus
@@ -725,22 +950,22 @@ impl<'a> NsfPlayer<'a> {
                 cyc_off += limit;
                 rem -= limit;
             } else {
+                let exp_bits = self.bus.apu.expansions.flags.bits();
+                let end_cyc = cyc_off + limit;
                 let mut active = NsfBlockBus {
                     bus: &mut self.bus,
                     block,
-                    cyc_off,
-                    pending: 0,
+                    apu_cyc: cyc_off,
+                    exp_cyc: cyc_off,
+                    cpu_cyc: cyc_off,
+                    end_cyc,
+                    exp_bits,
                 };
-                let mut ran = 0u32;
-                while !self.cpu.jammed && ran < limit {
-                    let c = self.cpu.step(&mut active);
-                    let stall = active.bus.apu.take_dmc_stall_cycles();
-                    let step = (c + stall).min(limit - ran);
-                    active.pending += step;
-                    ran += step;
-                }
-                active.flush();
-                cyc_off = active.cyc_off;
+                let _ = self.cpu.run_for_cycles(&mut active, limit);
+                let ran = active.cpu_cyc.saturating_sub(cyc_off).min(limit);
+                active.cpu_cyc = cyc_off + ran;
+                active.flush_all();
+                cyc_off = active.cpu_cyc;
                 self.cycles_until_play -= ran;
                 rem -= ran;
             }
