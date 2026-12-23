@@ -1,4 +1,6 @@
-use rp2a03::{ExpansionFlags, NSF_MAGIC, NSFE_MAGIC, NsfError, NsfFile, NsfPlayer};
+use rp2a03::{
+    ApuRegisterWrite, ExpansionFlags, NSF_MAGIC, NSFE_MAGIC, NsfError, NsfFile, NsfPlayer,
+};
 
 #[test]
 fn bankswitched_nsf_and_nsfe_parse_and_play() {
@@ -110,4 +112,76 @@ fn nsf_standard_sentinel_speeds_map_to_hardware_ppu_frames() {
         NsfFile::parse(&ntsc_120hz).unwrap().play_period_cycles(),
         14_914
     );
+}
+
+#[test]
+fn traced_init_and_play_capture_ordered_apu_writes_bank_switches_and_budgets() {
+    // 2-bank bankswitched NSF:
+    // - Bank 0 ($8000, INIT): writes $4015=$01, $4014=$02 (ignored), $4000=$BF, $4002=$FD, $4003=$08, RTS
+    // - Bank 1 ($9000, PLAY): switches $5FFA=1, reads $4015, writes $4002=(frame), RTS
+    let mut nsf = vec![0u8; 128 + 8192];
+    nsf[..5].copy_from_slice(NSF_MAGIC);
+    nsf[5] = 1;
+    nsf[6] = 2;
+    nsf[7] = 1;
+    nsf[8..10].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[10..12].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[12..14].copy_from_slice(&0x9000u16.to_le_bytes());
+    nsf[0x70..0x78].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+
+    let init = [
+        0xA9, 0x01, 0x8D, 0x15, 0x40, // LDA #$01; STA $4015
+        0xA9, 0x02, 0x8D, 0x14, 0x40, // LDA #$02; STA $4014 (OAM DMA, not APU)
+        0xA9, 0x01, 0x8D, 0x16, 0x40, // LDA #$01; STA $4016 (joypad, not APU)
+        0xA9, 0xBF, 0x8D, 0x00, 0x40, // LDA #$BF; STA $4000
+        0xA9, 0xFD, 0x8D, 0x02, 0x40, // LDA #$FD; STA $4002
+        0xA9, 0x08, 0x8D, 0x03, 0x40, // LDA #$08; STA $4003
+        0x60, // RTS
+    ];
+    nsf[128..128 + init.len()].copy_from_slice(&init);
+
+    let play = [
+        0xA9, 0x01, 0x8D, 0xFA, 0x5F, // LDA #$01; STA $5FFA (bank switch)
+        0xAD, 0x15, 0x40, // LDA $4015 (status read)
+        0xE6, 0x00, // INC $00
+        0xA5, 0x00, // LDA $00
+        0x8D, 0x02, 0x40, // STA $4002
+        0x60, // RTS
+    ];
+    nsf[128 + 4096..128 + 4096 + play.len()].copy_from_slice(&play);
+
+    let mut player = NsfPlayer::from_bytes(&nsf).expect("valid NSF");
+    let mut init_writes = Vec::new();
+    let init_stats = player.select_track_traced(0, 100_000, |w| init_writes.push(w));
+    assert!(init_stats.returned);
+    assert!(init_stats.cycles > 0);
+    assert_eq!(init_stats.bank_switches, 0);
+    let pairs: Vec<(u16, u8)> = init_writes.iter().map(|w| (w.addr, w.value)).collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (0x4015, 0x01),
+            (0x4000, 0xBF),
+            (0x4002, 0xFD),
+            (0x4003, 0x08)
+        ]
+    );
+    assert!(init_writes.windows(2).all(|w| w[0].cycle < w[1].cycle));
+
+    for frame in 1u8..=3 {
+        let mut writes = Vec::new();
+        let stats = player.step_play_frame_traced(50_000, |w: ApuRegisterWrite| writes.push(w));
+        assert!(stats.returned);
+        assert_eq!(stats.bank_switches, 1);
+        assert_eq!(writes.len(), 1);
+        assert_eq!((writes[0].addr, writes[0].value), (0x4002, frame));
+    }
+
+    // Infinite-loop PLAY must report `returned == false` without hanging.
+    let mut loop_nsf = nsf.clone();
+    loop_nsf[128 + 4096..128 + 4096 + 3].copy_from_slice(&[0x4C, 0x00, 0x90]); // JMP $9000
+    let mut looper = NsfPlayer::from_bytes(&loop_nsf).expect("valid NSF");
+    let stats = looper.step_play_frame_traced(256, |_| {});
+    assert!(!stats.returned);
+    assert!(stats.cycles >= 256);
 }

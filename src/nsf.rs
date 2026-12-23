@@ -12,6 +12,35 @@ use crate::cpu6502::{Bus6502, Cpu6502, FLAG_I, FLAG_U};
 use crate::expansion::ExpansionFlags;
 use crate::resample_blep::{BLIP_BLOCK, BlipBlock, ResampleMode};
 
+/// A single CPU write to an RP2A03 APU register (`$4000..=$4013`, `$4015`, or
+/// `$4017`) recorded during an NSF `INIT` or `PLAY` routine.
+///
+/// Controller/OAM DMA registers (`$4014`, `$4016`) are excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ApuRegisterWrite {
+    /// CPU register address (`$4000..=$4013`, `$4015`, or `$4017`).
+    pub addr: u16,
+    /// Byte value written to `addr`.
+    pub value: u8,
+    /// 6502 CPU cycle offset within the current `INIT` or `PLAY` call before
+    /// the writing instruction retires.
+    pub cycle: u32,
+}
+
+/// Execution summary returned by [`NsfPlayer::select_track_traced`] and
+/// [`NsfPlayer::step_play_frame_traced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NsfRoutineStats {
+    /// Total 6502 CPU cycles executed (including any DMC DMA stall cycles
+    /// incurred during `PLAY`).
+    pub cycles: u32,
+    /// Number of NSF bank-switch writes (`$5FF6..=$5FFF`) executed by the
+    /// routine.
+    pub bank_switches: u32,
+    /// `true` if the routine returned cleanly via `RTS` within `max_cycles`.
+    pub returned: bool,
+}
+
 /// Magic header for `.nsf` files (`"NESM\x1A"`).
 pub const NSF_MAGIC: &[u8; 5] = b"NESM\x1A";
 
@@ -711,6 +740,41 @@ impl Bus6502 for NsfBus<'_> {
     }
 }
 
+struct TracingNsfBus<'a, 'b, F> {
+    bus: &'b mut NsfBus<'a>,
+    cycle: u32,
+    bank_switches: u32,
+    on_write: F,
+}
+
+impl<F: FnMut(ApuRegisterWrite)> Bus6502 for TracingNsfBus<'_, '_, F> {
+    #[inline]
+    fn read(&mut self, addr: u16) -> u8 {
+        self.bus.read(addr)
+    }
+
+    #[inline]
+    fn write(&mut self, addr: u16, val: u8) {
+        match addr {
+            0x4000..=0x4013 | 0x4015 | 0x4017 => {
+                (self.on_write)(ApuRegisterWrite {
+                    addr,
+                    value: val,
+                    cycle: self.cycle,
+                });
+            }
+            0x5FF6 | 0x5FF7 if self.bus.fds_enabled && self.bus.bankswitched => {
+                self.bank_switches = self.bank_switches.saturating_add(1);
+            }
+            0x5FF8..=0x5FFF if self.bus.bankswitched => {
+                self.bank_switches = self.bank_switches.saturating_add(1);
+            }
+            _ => {}
+        }
+        self.bus.write(addr, val);
+    }
+}
+
 /// Complete `#![no_std]` zero-allocation `.nsf` / `.nsfe` player combining
 /// [`Cpu6502`] and [`Rp2a03`] (with all 6 Famicom expansion audio chips).
 pub struct NsfPlayer<'a> {
@@ -788,6 +852,21 @@ impl<'a> NsfPlayer<'a> {
 
     /// Selects and initializes 0-based `track` (clamped to `0..total_songs`).
     pub fn select_track(&mut self, track: u8) {
+        let _ = self.select_track_traced(track, 1_000_000, |_| {});
+    }
+
+    /// Selects and initializes 0-based `track` (clamped to `0..total_songs`),
+    /// invoking `on_write` for every RP2A03 APU register write (`$4000..=$4013`,
+    /// `$4015`, `$4017`) emitted by the soundtrack's `INIT` routine.
+    ///
+    /// Pre-`INIT` NSF specification register clearing (`$4000..=$4013 = 0`,
+    /// `$4015 = $0F`, `$4017 = $40`) is not reported to `on_write`.
+    pub fn select_track_traced<F: FnMut(ApuRegisterWrite)>(
+        &mut self,
+        track: u8,
+        max_cycles: u32,
+        on_write: F,
+    ) -> NsfRoutineStats {
         let idx = track.min(self.file.total_songs.saturating_sub(1));
         self.current_track = idx;
 
@@ -870,7 +949,7 @@ impl<'a> NsfPlayer<'a> {
             .apu
             .write_register_with_dma(0x4017, 0x40, &mut zero_dma);
 
-        // Execute INIT routine (bounded to 1,000,000 cycles for safety).
+        // Execute INIT routine (bounded to `max_cycles` for safety).
         self.cpu = Cpu6502::new();
         self.cpu.a = idx;
         self.cpu.x = if self.file.region == Region::Pal {
@@ -884,15 +963,90 @@ impl<'a> NsfPlayer<'a> {
         self.cpu.pc = 0x3F00;
         self.cpu.jammed = false;
 
-        let mut budget = 1_000_000u32;
-        while !self.cpu.jammed && budget > 0 {
-            let cyc = self.cpu.step(&mut self.bus);
-            budget = budget.saturating_sub(cyc);
+        let mut tracing = TracingNsfBus {
+            bus: &mut self.bus,
+            cycle: 0,
+            bank_switches: 0,
+            on_write,
+        };
+        while !self.cpu.jammed && tracing.cycle < max_cycles {
+            let cyc = self.cpu.step(&mut tracing);
+            tracing.cycle = tracing.cycle.saturating_add(cyc);
         }
+        let stats = NsfRoutineStats {
+            cycles: tracing.cycle,
+            bank_switches: tracing.bank_switches,
+            returned: self.cpu.jammed,
+        };
+
         // Baseline resampler levels to the post-INIT resting DAC outputs so the
         // power-on Triangle step (15) does not produce a startup DC pop.
         self.bus.apu.sync_resampler_baseline();
         self.cycles_until_play = self.play_period_cycles;
+        stats
+    }
+
+    /// Executes one NSF `PLAY` frame without rendering audio samples, invoking
+    /// `on_write` for every RP2A03 APU register write (`$4000..=$4013`, `$4015`,
+    /// `$4017`) and stepping the internal APU + DMC DMA across one full frame
+    /// period (`NsfFile::play_period_cycles`) so `$4015` status reads and
+    /// channel timers remain accurate on subsequent frames.
+    pub fn step_play_frame_traced<F: FnMut(ApuRegisterWrite)>(
+        &mut self,
+        max_cycles: u32,
+        on_write: F,
+    ) -> NsfRoutineStats {
+        self.start_play_frame();
+        let mut tracing = TracingNsfBus {
+            bus: &mut self.bus,
+            cycle: 0,
+            bank_switches: 0,
+            on_write,
+        };
+        while !self.cpu.jammed && tracing.cycle < max_cycles {
+            let cyc = self.cpu.step(&mut tracing);
+            let stall = tracing.bus.apu.take_dmc_stall_cycles();
+            let step = cyc.saturating_add(stall);
+            tracing.cycle = tracing.cycle.saturating_add(step);
+
+            let prg_banks = tracing.bus.prg_banks;
+            let prg_mem = &tracing.bus.prg_mem;
+            let mut dma_read = |dma_addr: u16| -> u8 {
+                let slot = usize::from((dma_addr >> 12) & 7);
+                let off = usize::from(dma_addr & 0x0FFF);
+                if let Some(bank) = prg_banks[slot] {
+                    bank[off]
+                } else {
+                    prg_mem[slot][off]
+                }
+            };
+            tracing.bus.apu.step_cycles(step, &mut dma_read);
+        }
+        let stats = NsfRoutineStats {
+            cycles: tracing.cycle,
+            bank_switches: tracing.bank_switches,
+            returned: self.cpu.jammed,
+        };
+
+        // Advance remaining frame cycles so APU length counters, frame counter,
+        // and DMC DMA stay aligned with the next PLAY boundary.
+        let rem = self.play_period_cycles.saturating_sub(stats.cycles);
+        if rem > 0 {
+            let prg_banks = self.bus.prg_banks;
+            let prg_mem = &self.bus.prg_mem;
+            let mut dma_read = |dma_addr: u16| -> u8 {
+                let slot = usize::from((dma_addr >> 12) & 7);
+                let off = usize::from(dma_addr & 0x0FFF);
+                if let Some(bank) = prg_banks[slot] {
+                    bank[off]
+                } else {
+                    prg_mem[slot][off]
+                }
+            };
+            self.bus.apu.step_cycles(rem, &mut dma_read);
+        }
+        self.cycles_until_play = self.play_period_cycles;
+        stats
     }
 
     #[inline]
