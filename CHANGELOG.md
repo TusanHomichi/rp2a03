@@ -4,6 +4,14 @@ All notable changes to `rp2a03` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-22
+
+### Added
+- **Zero-allocation `#![no_std]` NSF APU register-write tracing:** Added `ApuRegisterWrite`, `NsfRoutineStats`, `NsfPlayer::select_track_traced`, and `NsfPlayer::step_play_frame_traced` to capture ordered `$4000..=$4013`, `$4015`, and `$4017` register writes with cycle offsets, `$5FF6..=$5FFF` bank-switch counts, full FDS/expansion/DMC DMA support, and cycle-budget termination.
+
+### Fixed
+- Satisfied Rust 1.99+ `clippy::needless_range_loop` in the Sunsoft 5B tone counter loop under `-D warnings`.
+
 ## [0.1.1] - 2026-12-16
 
 ### Improved
