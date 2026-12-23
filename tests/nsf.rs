@@ -185,3 +185,157 @@ fn traced_init_and_play_capture_ordered_apu_writes_bank_switches_and_budgets() {
     assert!(!stats.returned);
     assert!(stats.cycles >= 256);
 }
+
+#[test]
+fn traced_routines_reject_unexpected_jam_and_enforce_inclusive_cycle_budgets() {
+    // Bare RTS NSF: JSR (6) + RTS (6) + trampoline sentinel KIL (2) = 14 cycles exact.
+    let mut nsf = vec![0u8; 128 + 16];
+    nsf[..5].copy_from_slice(NSF_MAGIC);
+    nsf[5] = 1;
+    nsf[6] = 1;
+    nsf[7] = 1;
+    nsf[8..10].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[10..12].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[12..14].copy_from_slice(&0x8001u16.to_le_bytes());
+    nsf[128] = 0x60; // INIT: RTS
+    nsf[129] = 0x60; // PLAY: RTS
+
+    // Exact (14), one-under (13), and one-over (15) budgets on INIT and PLAY.
+    let mut p = NsfPlayer::from_bytes_uninit(&nsf).expect("valid NSF");
+    let under = p.select_track_traced(0, 13, |_| {});
+    assert_eq!(under.cycles, 14);
+    assert!(!under.returned, "14 cycles must fail a 13-cycle budget");
+    let exact = p.select_track_traced(0, 14, |_| {});
+    assert_eq!(exact.cycles, 14);
+    assert!(
+        exact.returned,
+        "14 cycles must pass an exact 14-cycle budget"
+    );
+    let over = p.select_track_traced(0, 15, |_| {});
+    assert_eq!(over.cycles, 14);
+    assert!(over.returned);
+
+    let play_under = p.step_play_frame_traced(13, |_| {});
+    assert_eq!(play_under.cycles, 14);
+    assert!(!play_under.returned);
+    let play_exact = p.step_play_frame_traced(14, |_| {});
+    assert_eq!(play_exact.cycles, 14);
+    assert!(play_exact.returned);
+
+    // Unexpected KIL opcode (0x02) inside driver INIT or PLAY must report `returned == false`.
+    let mut jam_init = nsf.clone();
+    jam_init[128] = 0x02; // KIL in INIT
+    let mut pj = NsfPlayer::from_bytes_uninit(&jam_init).expect("uninit skips INIT");
+    let s = pj.select_track_traced(0, 1000, |_| {});
+    assert!(
+        !s.returned,
+        "driver KIL must not be accepted as a valid RTS"
+    );
+
+    let mut jam_play = nsf.clone();
+    jam_play[129] = 0x02; // KIL in PLAY
+    let mut pj2 = NsfPlayer::from_bytes_uninit(&jam_play).expect("valid NSF");
+    assert!(pj2.select_track_traced(0, 1000, |_| {}).returned);
+    assert!(!pj2.step_play_frame_traced(1000, |_| {}).returned);
+
+    // `from_bytes_uninit` must not run an infinite-loop INIT on construction.
+    let mut loop_init = nsf;
+    loop_init[128..131].copy_from_slice(&[0x4C, 0x00, 0x80]); // JMP $8000
+    let mut pl = NsfPlayer::from_bytes_uninit(&loop_init).expect("uninit skips infinite INIT");
+    let s = pl.select_track_traced(0, 64, |_| {});
+    assert!(!s.returned);
+    assert!(s.cycles >= 64);
+}
+
+#[test]
+fn traced_dmc_stalls_do_not_leak_and_first_play_matches_live_frame_timing() {
+    // NSF where INIT starts a fast DMC sample (period 54 cycles/bit = 432 cycles/byte)
+    // and enables Pulse 1 with a short length counter (length index 3 -> length 2 -> expires
+    // in 1 frame!). PLAY reads $4015 and writes it to $4002 so we can observe status parity,
+    // then executes a bare RTS on frame 2 while DMC runs during the idle frame.
+    let mut nsf = vec![0u8; 128 + 0x4000];
+    nsf[..5].copy_from_slice(NSF_MAGIC);
+    nsf[5] = 1;
+    nsf[6] = 1;
+    nsf[7] = 1;
+    nsf[8..10].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[10..12].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[12..14].copy_from_slice(&0x8040u16.to_le_bytes());
+
+    // INIT @ $8000: enable Pulse 1 (length = 2 via $4003 = $18 -> index 3) + DMC fast sample.
+    let init = [
+        0xA9, 0x01, 0x8D, 0x15, 0x40, // LDA #$01; STA $4015 (Pulse 1 on)
+        0xA9, 0x1F, 0x8D, 0x00, 0x40, // LDA #$1F; STA $4000 (length counter active!)
+        0xA9, 0xFD, 0x8D, 0x02, 0x40, // LDA #$FD; STA $4002
+        0xA9, 0x18, 0x8D, 0x03,
+        0x40, // LDA #$18; STA $4003 (len table[3] = 2 -> expires within 1 frame)
+        0xA9, 0x0F, 0x8D, 0x10, 0x40, // LDA #$0F; STA $4010 (DMC fastest rate)
+        0xA9, 0x00, 0x8D, 0x12, 0x40, // LDA #$00; STA $4012 ($C000)
+        0xA9, 0x20, 0x8D, 0x13, 0x40, // LDA #$20; STA $4013 (513 bytes)
+        0xA9, 0x11, 0x8D, 0x15, 0x40, // LDA #$11; STA $4015 (start DMC + keep Pulse 1)
+        0x60, // RTS
+    ];
+    nsf[128..128 + init.len()].copy_from_slice(&init);
+
+    // PLAY @ $8040: read $4015 and mirror bits 0..4 to $4002 (6+4+4+6+2 = 22 cycles base), RTS.
+    let play = [
+        0xAD, 0x15, 0x40, // LDA $4015 (4)
+        0x8D, 0x02, 0x40, // STA $4002 (4)
+        0x60, // RTS (6)
+    ];
+    nsf[128 + 0x40..128 + 0x40 + play.len()].copy_from_slice(&play);
+
+    let mut traced = NsfPlayer::from_bytes_uninit(&nsf).expect("valid NSF");
+    assert!(traced.select_track_traced(0, 100_000, |_| {}).returned);
+
+    // First PLAY runs 1 full frame after INIT (matching live render_*), so Pulse 1's length
+    // counter of 2 has already expired (bit 0 == 0) while DMC is active (bit 4 == 1)!
+    let mut f1_writes = Vec::new();
+    let s1 = traced.step_play_frame_traced(100_000, |w| f1_writes.push(w));
+    assert!(s1.returned);
+    assert_eq!(f1_writes.len(), 1);
+    assert_eq!(
+        f1_writes[0].value & 0x01,
+        0,
+        "Pulse 1 length=2 must expire during the 1-frame period between INIT and first PLAY"
+    );
+    assert_eq!(f1_writes[0].value & 0x10, 0x10, "DMC must remain active");
+
+    // Idle-frame DMC DMA stalls (~69 bytes * 4 cycles = ~276 cycles) must NOT leak into PLAY #2!
+    let s2 = traced.step_play_frame_traced(100_000, |_| {});
+    assert!(s2.returned);
+    assert!(
+        s2.cycles <= 30,
+        "idle-frame DMC stalls leaked into PLAY #2: got {} cycles (expected ~22..26)",
+        s2.cycles
+    );
+}
+
+#[test]
+fn absolute_rmw_emits_hardware_dummy_write_before_modified_write() {
+    // PLAY executes `INC $4002` (open bus $00 -> dummy write $00, then modified write $01).
+    let mut nsf = vec![0u8; 128 + 32];
+    nsf[..5].copy_from_slice(NSF_MAGIC);
+    nsf[5] = 1;
+    nsf[6] = 1;
+    nsf[7] = 1;
+    nsf[8..10].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[10..12].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[12..14].copy_from_slice(&0x8010u16.to_le_bytes());
+    nsf[128] = 0x60; // INIT: RTS
+    nsf[128 + 0x10..128 + 0x14].copy_from_slice(&[0xEE, 0x02, 0x40, 0x60]); // INC $4002; RTS
+
+    let mut p = NsfPlayer::from_bytes_uninit(&nsf).expect("valid NSF");
+    assert!(p.select_track_traced(0, 1000, |_| {}).returned);
+    let mut writes = Vec::new();
+    assert!(p.step_play_frame_traced(1000, |w| writes.push(w)).returned);
+    let pairs: Vec<(u16, u8)> = writes.iter().map(|w| (w.addr, w.value)).collect();
+    assert_eq!(
+        pairs.len(),
+        2,
+        "INC abs must emit original then modified write"
+    );
+    assert_eq!(pairs[0].0, 0x4002);
+    assert_eq!(pairs[1].0, 0x4002);
+    assert_eq!(pairs[1].1, pairs[0].1.wrapping_add(1));
+}

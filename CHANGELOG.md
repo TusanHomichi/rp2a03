@@ -4,6 +4,17 @@ All notable changes to `rp2a03` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
+### Added
+- `NsfPlayer::from_bytes_uninit` and `NsfPlayer::from_file_uninit` constructors for tracing harnesses that need to observe or budget `INIT` without executing it implicitly on construction.
+- `const fn` qualification on `NsfPlayer::file` and `NsfPlayer::current_track`.
+
+### Fixed
+- **NSF tracing return & cycle-budget accuracy:** `select_track_traced` and `step_play_frame_traced` now verify the CPU halted at the exact `$3F03`/`$3F07` trampoline sentinel (rejecting unexpected `KIL`/`JAM` opcodes inside driver code) and enforce an inclusive `cycles <= max_cycles` budget.
+- **DMC stall isolation & frame alignment:** Unified APU/DMA stall stepping across `INIT`, `PLAY`, and idle frame periods so DMC DMA stalls triggered during `INIT`/`PLAY` are accounted immediately, idle-period stalls never leak into the next `PLAY`, and traced first-`PLAY` timing matches live `render_*` frame scheduling.
+- **6502 read-modify-write bus fidelity:** Absolute/indexed `INC`, `DEC`, `ASL`, `LSR`, `ROL`, and `ROR` instructions now emit the hardware dummy write of the original value before writing the modified value.
+
 ## [0.1.2] - 2026-12-22
 
 ### Added

@@ -702,7 +702,9 @@ impl FastCpu {
             }
             0xEE | 0xFE => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
-                let v = bus.read(addr).wrapping_add(1);
+                let old = bus.read(addr);
+                bus.write(addr, old);
+                let v = old.wrapping_add(1);
                 bus.write(addr, v);
                 self.set_nz(v);
                 cyc
@@ -723,7 +725,9 @@ impl FastCpu {
             }
             0xCE | 0xDE => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
-                let v = bus.read(addr).wrapping_sub(1);
+                let old = bus.read(addr);
+                bus.write(addr, old);
+                let v = old.wrapping_sub(1);
                 bus.write(addr, v);
                 self.set_nz(v);
                 cyc
@@ -754,9 +758,10 @@ impl FastCpu {
             }
             0x0E | 0x1E => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
-                let mut v = bus.read(addr);
-                self.set_flag(FLAG_C, (v & 0x80) != 0);
-                v <<= 1;
+                let old = bus.read(addr);
+                bus.write(addr, old);
+                self.set_flag(FLAG_C, (old & 0x80) != 0);
+                let v = old << 1;
                 bus.write(addr, v);
                 self.set_nz(v);
                 cyc
@@ -787,9 +792,10 @@ impl FastCpu {
             }
             0x4E | 0x5E => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
-                let mut v = bus.read(addr);
-                self.set_flag(FLAG_C, (v & 0x01) != 0);
-                v >>= 1;
+                let old = bus.read(addr);
+                bus.write(addr, old);
+                self.set_flag(FLAG_C, (old & 0x01) != 0);
+                let v = old >> 1;
                 bus.write(addr, v);
                 self.set_nz(v);
                 cyc
@@ -823,10 +829,11 @@ impl FastCpu {
             }
             0x2E | 0x3E => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
-                let mut v = bus.read(addr);
+                let old = bus.read(addr);
+                bus.write(addr, old);
                 let c = self.p & FLAG_C;
-                self.set_flag(FLAG_C, (v & 0x80) != 0);
-                v = (v << 1) | c;
+                self.set_flag(FLAG_C, (old & 0x80) != 0);
+                let v = (old << 1) | c;
                 bus.write(addr, v);
                 self.set_nz(v);
                 cyc
@@ -860,10 +867,11 @@ impl FastCpu {
             }
             0x6E | 0x7E => {
                 let (addr, cyc) = self.rmw_addr(bus, op);
-                let mut v = bus.read(addr);
+                let old = bus.read(addr);
+                bus.write(addr, old);
                 let c = (self.p & FLAG_C) << 7;
-                self.set_flag(FLAG_C, (v & 0x01) != 0);
-                v = (v >> 1) | c;
+                self.set_flag(FLAG_C, (old & 0x01) != 0);
+                let v = (old >> 1) | c;
                 bus.write(addr, v);
                 self.set_nz(v);
                 cyc
