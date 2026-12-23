@@ -1,0 +1,91 @@
+{
+  "conary": "note v1",
+  "change": "50ztaep0spsfpywjahy1ts6bcm",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "rp2a03"
+  },
+  "pr": 2,
+  "url": "https://github.com/TusanHomichi/rp2a03/pull/2",
+  "summary": "nsf: add zero-alloc no_std APU register-write tracing on NsfPlayer",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "57aa6db7ef959fc4c1c3a25016bec58c555e3b4d354198ad34611e2eb0a56269",
+    "before": "3d9c4933553de712dc94d665b325eac095489097",
+    "after": "cd6457634f5d2c0dfe28b86e45d9a8bfbfe80054",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798008810000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158361830302"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158361830284"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158361830196"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158361829714"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158370577167"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158370528876"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158370528390"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158370527215"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158370525308"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "error",
+      "source": "https://github.com/TusanHomichi/rp2a03/actions/runs/51266819211/job/158361830163"
+    }
+  ]
+}
