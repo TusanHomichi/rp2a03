@@ -410,10 +410,10 @@ impl Sunsoft5bAudio {
             jump = jump.max(1);
             tick += jump;
 
-            for ch in 0..3 {
+            for (ch, &period) in periods.iter().enumerate() {
                 let tc = u32::from(self.tone_counter[ch]);
                 if tc <= jump {
-                    self.tone_counter[ch] = periods[ch];
+                    self.tone_counter[ch] = period;
                     self.tone_out[ch] = !self.tone_out[ch];
                 } else {
                     self.tone_counter[ch] = (tc - jump) as u16;

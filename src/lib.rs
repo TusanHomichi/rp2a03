@@ -57,7 +57,9 @@ pub use expansion::{
     Vrc7Audio,
 };
 pub use filter::OutputFilter;
-pub use nsf::{NSF_MAGIC, NSFE_MAGIC, NsfError, NsfFile, NsfPlayer};
+pub use nsf::{
+    ApuRegisterWrite, NSF_MAGIC, NSFE_MAGIC, NsfError, NsfFile, NsfPlayer, NsfRoutineStats,
+};
 pub use resample_blep::ResampleMode;
 pub use state::{STATE_SIZE, StateError};
 
