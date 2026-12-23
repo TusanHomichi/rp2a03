@@ -459,13 +459,17 @@ struct NsfBlockBus<'b, 'a> {
     bus: &'b mut NsfBus<'a>,
     block: &'b mut BlipBlock,
     code_bank: &'a [u8; 4096],
-    code_base: u16, // 4 KiB aligned PC base ($8000..=$F000), or 0 when uncached
+    code_base: u16, // 4 KiB aligned PC base ($8000..=$F000), or NO_CODE_BANK
     apu_cyc: u32,
     exp_cyc: u32,
     cpu_cyc: u32,
     end_cyc: u32,
     exp_bits: u8,
 }
+
+/// "No bank cached". It can't be 0: that is the base of the RAM page, so a driver running from
+/// RAM would match it and fetch `ZERO_BANK`. Nothing runs from the I/O page.
+const NO_CODE_BANK: u16 = 0x4000;
 
 impl NsfBlockBus<'_, '_> {
     #[cold]
@@ -538,7 +542,7 @@ impl NsfBlockBus<'_, '_> {
             }
             self.bus.write(addr, val);
             // Invalidate cached 4 KiB code bank pointer so next fetch re-binds.
-            self.code_base = 0;
+            self.code_base = NO_CODE_BANK;
             return;
         }
         if self.exp_bits != 0 && addr >= 0x4040 {
@@ -558,7 +562,7 @@ impl NsfBlockBus<'_, '_> {
             }
         }
         if self.bus.fds_enabled && (0x8000..=0xDFFF).contains(&addr) {
-            self.code_base = 0;
+            self.code_base = NO_CODE_BANK;
         }
         self.bus.write(addr, val);
     }
@@ -1011,6 +1015,9 @@ impl<'a> NsfPlayer<'a> {
 
         let stats = self.run_routine_traced(INIT_RETURN_PC, max_cycles, on_write);
 
+        // An INIT that never returns is cut at the budget, and PLAY takes over.
+        self.cpu.jammed = true;
+
         // Baseline resampler levels to the post-INIT resting DAC outputs so the
         // power-on Triangle step (15) does not produce a startup DC pop.
         self.bus.apu.sync_resampler_baseline();
@@ -1081,6 +1088,10 @@ impl<'a> NsfPlayer<'a> {
 
     #[inline]
     fn start_play_frame(&mut self) {
+        // A PLAY call that outlasts its period keeps going; the next one waits for its RTS.
+        if !self.cpu.jammed {
+            return;
+        }
         self.cpu.sp = 0xFD;
         self.cpu.pc = 0x3F04;
         self.cpu.jammed = false;
@@ -1154,7 +1165,7 @@ impl<'a> NsfPlayer<'a> {
                     bus: &mut self.bus,
                     block,
                     code_bank: &ZERO_BANK,
-                    code_base: 0,
+                    code_base: NO_CODE_BANK,
                     apu_cyc: cyc_off,
                     exp_cyc: cyc_off,
                     cpu_cyc: cyc_off,
