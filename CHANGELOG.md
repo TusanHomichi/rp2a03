@@ -4,6 +4,10 @@ All notable changes to `rp2a03` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **NSF drivers running from RAM:** The block renderer took the RAM page for an uncached code bank and fetched zeros, so a driver that copies itself to `$0200` stayed silent.
+- **Long `PLAY` calls:** A `PLAY` that outlasts its period now runs to its `RTS` instead of being restarted from the top every frame.
+
 ## [0.1.3] - 2026-12-22
 
 ### Added

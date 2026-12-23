@@ -339,3 +339,58 @@ fn absolute_rmw_emits_hardware_dummy_write_before_modified_write() {
     assert_eq!(pairs[1].0, 0x4002);
     assert_eq!(pairs[1].1, pairs[0].1.wrapping_add(1));
 }
+
+/// Pulse 1 on, holding a note.
+const NOTE_ON: [u8; 21] = [
+    0xA9, 0x01, 0x8D, 0x15, 0x40, // LDA #$01; STA $4015
+    0xA9, 0xBF, 0x8D, 0x00, 0x40, // LDA #$BF; STA $4000
+    0xA9, 0xFD, 0x8D, 0x02, 0x40, // LDA #$FD; STA $4002
+    0xA9, 0x08, 0x8D, 0x03, 0x40, // LDA #$08; STA $4003
+    0x60, // RTS
+];
+
+fn plays_a_note(play: u16, code: &[u8]) -> bool {
+    let mut nsf = vec![0u8; 128];
+    nsf[..5].copy_from_slice(NSF_MAGIC);
+    nsf[5..8].copy_from_slice(&[1, 1, 1]);
+    nsf[8..10].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[10..12].copy_from_slice(&0x8000u16.to_le_bytes());
+    nsf[12..14].copy_from_slice(&play.to_le_bytes());
+    nsf.extend_from_slice(code);
+
+    let mut stereo = vec![[0.0_f32; 2]; 9_600];
+    let mut player = NsfPlayer::from_bytes(&nsf).expect("valid NSF");
+    player.render_stereo_f32(48_000, &mut stereo);
+    stereo.iter().any(|[left, _]| left.abs() > 0.02)
+}
+
+#[test]
+fn a_driver_copied_to_ram_plays() {
+    let mut code = vec![
+        0xA2, 0x14, // LDX #$14
+        0xBD, 0x10, 0x80, // LDA $8010,X
+        0x9D, 0x00, 0x02, // STA $0200,X
+        0xCA, // DEX
+        0x10, 0xF7, // BPL
+        0x60, // RTS
+        0x4C, 0x00, 0x02, // $800C (PLAY): JMP $0200
+        0xEA,
+    ];
+    code.extend_from_slice(&NOTE_ON);
+    assert!(plays_a_note(0x800C, &code));
+}
+
+#[test]
+fn a_play_call_longer_than_its_period_finishes() {
+    let mut code = vec![
+        0x60, // $8000 (INIT): RTS
+        0xA0, 0x40, // $8001 (PLAY): LDY #$40
+        0xA2, 0x00, // LDX #$00
+        0xCA, // DEX
+        0xD0, 0xFD, // BNE
+        0x88, // DEY
+        0xD0, 0xF8, // BNE
+    ];
+    code.extend_from_slice(&NOTE_ON);
+    assert!(plays_a_note(0x8001, &code));
+}
